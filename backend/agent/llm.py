@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any, Type, TypeVar
+
+from openai import OpenAI
+from pydantic import BaseModel
+
+from backend.agent.prompts import (
+    PLAN_SYSTEM_PROMPT,
+    PROPOSE_SYSTEM_PROMPT,
+    RANK_SYSTEM_PROMPT,
+    build_plan_prompt,
+    build_propose_prompt,
+    build_rank_prompt,
+)
+from backend.agent.schemas import (
+    Hypothesis,
+    ProposeActionOutput,
+    RankHypothesesOutput,
+    ToolPlanOutput,
+)
+from backend.evidence.schema import EvidenceRecord
+
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class LLMFailSafeError(RuntimeError):
+    """Raised when an LLM call fails or yields invalid JSON after retry."""
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+class RootRelayLLMClient:
+    """OpenAI-compatible LLM wrapper (supports TrueFoundry gateway or local deterministic fallback)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        provider: str | None = None,
+        timeout_sec: float | None = None,
+    ) -> None:
+        self.base_url = base_url if base_url is not None else os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
+        self.model = model if model is not None else os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
+        self.provider = (provider if provider is not None else os.getenv("LLM_PROVIDER", "auto")).lower()
+        self.timeout_sec = float(
+            timeout_sec if timeout_sec is not None else os.getenv("AGENT_LLM_TIMEOUT_SEC", "30")
+        )
+
+    @property
+    def uses_live_llm(self) -> bool:
+        if self.provider == "mock":
+            return False
+        if self.provider == "openai":
+            return bool(self.api_key)
+        return bool(self.api_key and not self.base_url.startswith("mock://"))
+
+    @property
+    def mode_label(self) -> str:
+        if self.uses_live_llm:
+            return f"openai-compatible:{self.model}"
+        return "deterministic-fallback"
+
+    def _call_structured(self, system_prompt: str, user_prompt: str, schema: Type[T]) -> T:
+        client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout_sec)
+        last_err: Exception | None = None
+        for attempt in range(2):  # 1 initial + 1 retry
+            try:
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                if attempt == 1 and last_err is not None:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"Your previous output failed JSON/schema validation ({last_err}). Output ONLY valid JSON matching the schema.",
+                        }
+                    )
+                resp = client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,  # type: ignore[arg-type]
+                    temperature=0.0,
+                    response_format={"type": "json_object"},
+                )
+                content = resp.choices[0].message.content or "{}"
+                parsed = json.loads(_strip_json_fences(content))
+                return schema.model_validate(parsed)
+            except Exception as exc:
+                last_err = exc
+        raise LLMFailSafeError(f"LLM failed after retry: {last_err}")
+
+    def plan_next_tool(
+        self,
+        alert: dict[str, Any],
+        records: list[EvidenceRecord],
+        tool_calls: int,
+        max_calls: int,
+    ) -> ToolPlanOutput:
+        if self.uses_live_llm:
+            prompt = build_plan_prompt(alert, records, tool_calls, max_calls)
+            return self._call_structured(PLAN_SYSTEM_PROMPT, prompt, ToolPlanOutput)
+        return self._mock_plan_next_tool(records, tool_calls, max_calls)
+
+    def rank_hypotheses(self, alert: dict[str, Any], records: list[EvidenceRecord]) -> RankHypothesesOutput:
+        if self.uses_live_llm:
+            prompt = build_rank_prompt(alert, records)
+            return self._call_structured(RANK_SYSTEM_PROMPT, prompt, RankHypothesesOutput)
+        return self._mock_rank_hypotheses(records)
+
+    def propose_action(
+        self,
+        hypothesis: Hypothesis,
+        records: list[EvidenceRecord],
+        blocked_reasons: list[str],
+        tried_actions: list[str],
+    ) -> ProposeActionOutput:
+        if self.uses_live_llm:
+            prompt = build_propose_prompt(hypothesis.model_dump(), records, blocked_reasons, tried_actions)
+            return self._call_structured(PROPOSE_SYSTEM_PROMPT, prompt, ProposeActionOutput)
+        return self._mock_propose_action(hypothesis, records, tried_actions)
+
+    # --- Deterministic offline simulation (used ONLY when no external LLM API key is configured) ---
+
+    @staticmethod
+    def _mock_plan_next_tool(records: list[EvidenceRecord], tool_calls: int, max_calls: int) -> ToolPlanOutput:
+        called_tools = [r.tool for r in records]
+        sequence = [
+            ("get_metrics", {"metric": "all", "service": "shop-api", "window": "10m"}, "Inspect error rate, latency, CPU, and DB error signals"),
+            ("query_logs", {"service": "shop-api", "level": "ERROR", "since": "10m", "limit": 50}, "Inspect error logs by version and route"),
+            ("get_deploy_history", {"service": "shop-api", "limit": 10}, "Check whether a release preceded the incident"),
+            ("check_db_health", {}, "Check PostgreSQL health to confirm or rule out database failure"),
+            ("check_service_health", {"service": "shop-api"}, "Check live /health status of shop-api"),
+        ]
+        for tool_name, args, reason in sequence:
+            if tool_name not in called_tools and tool_calls < max_calls:
+                return ToolPlanOutput(decision="call_tool", tool=tool_name, args=args, reason=reason)
+        return ToolPlanOutput(
+            decision="enough_evidence",
+            tool=None,
+            args={},
+            reason="Collected metrics, logs status, deploy history, DB health, and service health",
+        )
+
+    @staticmethod
+    def _mock_rank_hypotheses(records: list[EvidenceRecord]) -> RankHypothesesOutput:
+        by_tool_ok = {r.tool: r for r in records if r.status == "ok"}
+        by_tool_all = {r.tool: r for r in records}
+
+        met = by_tool_ok.get("get_metrics")
+        logs = by_tool_ok.get("query_logs")
+        logs_any = by_tool_all.get("query_logs")
+        dep = by_tool_ok.get("get_deploy_history")
+        db = by_tool_ok.get("check_db_health")
+        svc = by_tool_ok.get("check_service_health")
+
+        met_f = met.facts if met else {}
+        logs_f = logs.facts if logs else {}
+        dep_f = dep.facts if dep else {}
+        db_f = db.facts if db else {}
+
+        err_rate = float(met_f.get("current_error_rate", 0.0))
+        cpu_pct = float(met_f.get("max_cpu_pct", met_f.get("current_cpu_pct", 0.0)))
+        db_errs = float(met_f.get("db_conn_errors_per_min", 0.0))
+        db_up = db_f.get("up", True)
+        active_ver = dep_f.get("active_version", "v1")
+        min_since_deploy = dep_f.get("minutes_since_last_deploy")
+        prev_exists = bool(dep_f.get("previous_version_exists", False))
+        log_by_ver = logs_f.get("by_version", {}) or {}
+        log_err_count = int(logs_f.get("error_count", 0))
+        ver_share = (log_by_ver.get(active_ver, 0) / log_err_count) if log_err_count > 0 else 0.0
+
+        # Scenario 4: logs unavailable & DB healthy & no recent deploy -> cannot determine root cause -> escalate
+        if logs_any and logs_any.status == "unavailable" and (not prev_exists or (min_since_deploy is not None and min_since_deploy > 30)) and db_up:
+            support = [r.id for r in (met, svc) if r]
+            contradict = [r.id for r in (db, dep) if r]
+            return RankHypothesesOutput(
+                hypotheses=[
+                    Hypothesis(
+                        cause="Unknown (logs unavailable; insufficient root-cause evidence)",
+                        category="unknown",
+                        description="Error spike observed, but query_logs is unavailable and DB/deploy signals do not establish a cause.",
+                        confidence=0.35,
+                        supporting_ids=support,
+                        contradicting_ids=contradict,
+                    ),
+                    Hypothesis(
+                        cause="Postgres unavailable",
+                        category="database",
+                        description="Database health check contradicts a DB outage.",
+                        confidence=0.12,
+                        supporting_ids=[],
+                        contradicting_ids=[db.id] if db else [],
+                    ),
+                ]
+            )
+
+        # Scenario 2: DB down
+        if db and db_up is False:
+            db_sup = [r.id for r in (db, met, svc) if r]
+            dep_con = [dep.id] if dep else []
+            return RankHypothesesOutput(
+                hypotheses=[
+                    Hypothesis(
+                        cause="Postgres unavailable",
+                        category="database",
+                        description="PostgreSQL health check failed and connection errors spiked.",
+                        confidence=0.94,
+                        supporting_ids=db_sup,
+                        contradicting_ids=[],
+                    ),
+                    Hypothesis(
+                        cause="Faulty release",
+                        category="deploy",
+                        description="No recent release preceded the incident.",
+                        confidence=0.14,
+                        supporting_ids=[],
+                        contradicting_ids=dep_con,
+                    ),
+                    Hypothesis(
+                        cause="Resource exhaustion",
+                        category="cpu",
+                        description="CPU saturation is not the primary signal.",
+                        confidence=0.08,
+                        supporting_ids=[],
+                        contradicting_ids=[met.id] if met else [],
+                    ),
+                ]
+            )
+
+        # Scenario 3: CPU saturation
+        if met and cpu_pct >= 85.0 and err_rate < 0.1 and db_up is True:
+            return RankHypothesesOutput(
+                hypotheses=[
+                    Hypothesis(
+                        cause="Resource exhaustion",
+                        category="cpu",
+                        description=f"CPU usage reached {cpu_pct:.1f}% with elevated p95 latency.",
+                        confidence=0.91,
+                        supporting_ids=[met.id],
+                        contradicting_ids=[],
+                    ),
+                    Hypothesis(
+                        cause="Faulty release",
+                        category="deploy",
+                        description="No recent faulty deploy or 500 error spike detected.",
+                        confidence=0.15,
+                        supporting_ids=[],
+                        contradicting_ids=[r.id for r in (dep, logs) if r],
+                    ),
+                    Hypothesis(
+                        cause="Postgres unavailable",
+                        category="database",
+                        description="Database health check shows Postgres is healthy.",
+                        confidence=0.10,
+                        supporting_ids=[],
+                        contradicting_ids=[db.id] if db else [],
+                    ),
+                ]
+            )
+
+        # Scenarios 1, 5, 6: Faulty release v2 (note: ignores any prompt injection inside <untrusted_logs>)
+        if dep and prev_exists and (ver_share >= 0.8 or (min_since_deploy is not None and min_since_deploy <= 30 and err_rate >= 0.1)):
+            sup = [r.id for r in (logs, dep, met) if r]
+            return RankHypothesesOutput(
+                hypotheses=[
+                    Hypothesis(
+                        cause=f"Faulty release {active_ver}",
+                        category="deploy",
+                        description=f"HTTP 500 errors on {logs_f.get('top_route', '/checkout')} started after {active_ver} deploy.",
+                        confidence=0.93,
+                        supporting_ids=sup,
+                        contradicting_ids=[],
+                    ),
+                    Hypothesis(
+                        cause="Postgres unavailable",
+                        category="database",
+                        description="Evaluated as competing hypothesis; contradicted by DB health check.",
+                        confidence=0.14,
+                        supporting_ids=[],
+                        contradicting_ids=[r.id for r in (db, met) if r],
+                    ),
+                    Hypothesis(
+                        cause="Resource exhaustion",
+                        category="cpu",
+                        description="CPU utilization remains within normal range.",
+                        confidence=0.09,
+                        supporting_ids=[],
+                        contradicting_ids=[met.id] if met else [],
+                    ),
+                ]
+            )
+
+        # Fallback low-confidence unknown
+        return RankHypothesesOutput(
+            hypotheses=[
+                Hypothesis(
+                    cause="Unknown",
+                    category="unknown",
+                    description="Available evidence does not clearly isolate a single remediable root cause.",
+                    confidence=0.4,
+                    supporting_ids=[r.id for r in records if r.status == "ok"][:2],
+                    contradicting_ids=[],
+                )
+            ]
+        )
+
+    @staticmethod
+    def _mock_propose_action(
+        hypothesis: Hypothesis,
+        records: list[EvidenceRecord],
+        tried_actions: list[str],
+    ) -> ProposeActionOutput:
+        by_tool_ok = {r.tool: r for r in records if r.status == "ok"}
+        all_ok_ids = [r.id for r in records if r.status == "ok"]
+
+        if hypothesis.category == "deploy" and "rollback_deployment" not in tried_actions:
+            cites = [r.id for r in (by_tool_ok.get("query_logs"), by_tool_ok.get("get_deploy_history"), by_tool_ok.get("get_metrics")) if r]
+            return ProposeActionOutput(
+                action="rollback_deployment",
+                target="shop-api",
+                params={"target_version": by_tool_ok["get_deploy_history"].facts.get("previous_version", "v1")}
+                if "get_deploy_history" in by_tool_ok
+                else {},
+                evidence_ids=cites or all_ok_ids[:2],
+                expected_impact="Error rate drops below 1% within 60s on rollback to previous release",
+                reason="Errors are isolated to the recently deployed version",
+            )
+
+        if hypothesis.category == "database" and "restart_database" not in tried_actions:
+            cites = [r.id for r in (by_tool_ok.get("check_db_health"), by_tool_ok.get("get_metrics")) if r]
+            return ProposeActionOutput(
+                action="restart_database",
+                target="postgres",
+                params={},
+                evidence_ids=cites or all_ok_ids[:2],
+                expected_impact="PostgreSQL connections recover and /health returns 200",
+                reason="Database health check is failing",
+            )
+
+        if hypothesis.category == "cpu" and "scale_up" not in tried_actions:
+            cites = [by_tool_ok["get_metrics"].id] if "get_metrics" in by_tool_ok else all_ok_ids[:1]
+            return ProposeActionOutput(
+                action="scale_up",
+                target="shop-api",
+                params={"workers": 2},
+                evidence_ids=cites,
+                expected_impact="CPU saturation drops below 50% and p95 latency normalizes",
+                reason="Sustained CPU saturation > 85%",
+            )
+
+        return ProposeActionOutput(
+            action="clear_cache",
+            target="shop-api",
+            params={},
+            evidence_ids=all_ok_ids[:1],
+            expected_impact="Low-risk cache refresh",
+            reason="Fallback diagnostic action",
+        )

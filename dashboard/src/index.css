@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+.projector-mode {
+  font-size: 18px;
+}
+
+.projector-mode h1 {
+  font-size: 2rem;
+}
+
+.projector-mode h2 {
+  font-size: 1.4rem;
+}
+
+.projector-mode .text-xs {
+  font-size: 0.92rem;
+}
+
+.projector-mode .text-sm {
+  font-size: 1.05rem;
+}
