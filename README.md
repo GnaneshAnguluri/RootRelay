@@ -95,9 +95,23 @@ cd dashboard && npm run dev
 
 ---
 
-## TrueFoundry AI Gateway / LLM Configuration
+## LLM Configuration (Gemini API Keys or TrueFoundry Gateway)
 
-RootRelay uses an OpenAI-compatible client (`backend/agent/llm.py`) driven by `.env`:
+RootRelay uses an OpenAI-compatible client (`backend/agent/llm.py`) that works out of the box with **Google Gemini API keys** as well as **TrueFoundry AI Gateway**:
+
+### Option A: Gemini API Key (recommended if using Gemini keys directly)
+
+Create `.env` from `.env.example` and add your Gemini key (or comma-separated keys for automatic rotation on rate-limit retry):
+
+```env
+GEMINI_API_KEY=AIza...
+GEMINI_MODEL=gemini-2.5-flash
+LLM_PROVIDER=auto
+```
+
+RootRelay automatically routes `GEMINI_API_KEY` (or any `AIza...` key) to Google's OpenAI-compatible Gemini endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/`).
+
+### Option B: TrueFoundry AI Gateway (or any OpenAI-compatible endpoint)
 
 ```env
 LLM_BASE_URL=https://<your-truefoundry-gateway-endpoint>/v1
@@ -106,7 +120,7 @@ LLM_API_KEY=<your-truefoundry-token>
 LLM_PROVIDER=auto
 ```
 
-Swapping between TrueFoundry AI Gateway and any OpenAI-compatible fallback endpoint requires only changing these environment variables.
+Swapping between Gemini direct, TrueFoundry AI Gateway, and offline `deterministic-fallback` mode requires only updating `.env`.
 
 ---
 

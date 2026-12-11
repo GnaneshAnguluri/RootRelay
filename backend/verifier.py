@@ -42,8 +42,8 @@ def _default_probe() -> dict[str, Any]:
         metrics_resp.raise_for_status()
         metrics_data = metrics_resp.json()
         curr = metrics_data.get("current", {})
-        if int(curr.get("requests_30s", 0)) == 0:
-            # Send a lightweight canary pair when no background traffic arrived yet since transition
+        # If background loadgen isn't actively generating >= 5 reqs/10s, send a lightweight live canary pair
+        if int(curr.get("requests_30s", 0)) < 5:
             try:
                 client.get(f"{_shop_api_url()}/products")
                 client.post(f"{_shop_api_url()}/checkout", json={"product_id": "sku-101", "qty": 1})

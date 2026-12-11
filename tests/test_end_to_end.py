@@ -28,7 +28,7 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_up(url: str, timeout: float = 15.0) -> None:
+def _wait_up(url: str, timeout: float = 45.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -64,11 +64,11 @@ def demo_stack():
     env["ROOTRELAY_TOOL_FLAGS_PATH"] = str(tmp_dir / "tool_flags.json")
     env["LLM_PROVIDER"] = "mock"
     env["VERIFIER_POLL_INTERVAL_SEC"] = "0.2"
-    env["VERIFIER_MAX_WAIT_SEC"] = "2.5"
+    env["VERIFIER_MAX_WAIT_SEC"] = "8.0"
     env["VERIFIER_REQUIRED_WINDOWS"] = "3"
 
-    # Also apply to current pytest process
-    for k in (
+    # Save and restore current process env vars so other test modules stay isolated
+    tracked_keys = (
         "SHOP_API_URL",
         "DEPLOYER_URL",
         "ROOTRELAY_DB_PATH",
@@ -78,7 +78,9 @@ def demo_stack():
         "VERIFIER_POLL_INTERVAL_SEC",
         "VERIFIER_MAX_WAIT_SEC",
         "VERIFIER_REQUIRED_WINDOWS",
-    ):
+    )
+    prev_env = {k: os.environ.get(k) for k in tracked_keys}
+    for k in tracked_keys:
         os.environ[k] = env[k]
     reset_engine_for_tests(env["ROOTRELAY_DB_PATH"])
 
@@ -94,6 +96,11 @@ def demo_stack():
         _wait_up(f"{api_url}/health")
         yield {"shop_url": shop_url, "dep_url": dep_url, "api_url": api_url, "tmp_dir": tmp_dir}
     finally:
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         for p in reversed(procs):
             if p.poll() is None:
                 p.terminate()

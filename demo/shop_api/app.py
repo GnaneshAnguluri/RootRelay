@@ -186,17 +186,23 @@ def _init_db() -> None:
             pass
 
 
+_sqlite_local = threading.local()
+
+
 @contextmanager
 def _get_db_conn():
     if state.db_down_simulated:
         raise ConnectionError("Simulated PostgreSQL connection refused on port 5432")
     if DATABASE_URL.startswith("sqlite:///"):
         db_path = DATABASE_URL.replace("sqlite:///", "", 1)
-        conn = sqlite3.connect(db_path, timeout=2.0)
-        try:
-            yield ("sqlite", conn)
-        finally:
-            conn.close()
+        conn = getattr(_sqlite_local, "conn", None)
+        if conn is None or getattr(_sqlite_local, "db_path", None) != db_path:
+            conn = sqlite3.connect(db_path, timeout=2.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            _sqlite_local.conn = conn
+            _sqlite_local.db_path = db_path
+        yield ("sqlite", conn)
     elif DATABASE_URL.startswith("postgresql"):
         if psycopg2 is None:
             raise RuntimeError("psycopg2 not installed for PostgreSQL DATABASE_URL")

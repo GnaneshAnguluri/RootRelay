@@ -7,8 +7,10 @@ import time
 from pathlib import Path
 
 import httpx
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
 
 
 def _wait_ready(url: str, name: str, timeout: float = 15.0) -> None:

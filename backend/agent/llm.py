@@ -27,6 +27,11 @@ from backend.evidence.schema import EvidenceRecord
 
 T = TypeVar("T", bound=BaseModel)
 
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
 
 class LLMFailSafeError(RuntimeError):
     """Raised when an LLM call fails or yields invalid JSON after retry."""
@@ -41,7 +46,7 @@ def _strip_json_fences(raw: str) -> str:
 
 
 class RootRelayLLMClient:
-    """OpenAI-compatible LLM wrapper (supports TrueFoundry gateway or local deterministic fallback)."""
+    """OpenAI-compatible LLM wrapper supporting Gemini API keys, TrueFoundry AI Gateway, and local fallback."""
 
     def __init__(
         self,
@@ -51,32 +56,62 @@ class RootRelayLLMClient:
         provider: str | None = None,
         timeout_sec: float | None = None,
     ) -> None:
-        self.base_url = base_url if base_url is not None else os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
-        self.model = model if model is not None else os.getenv("LLM_MODEL", "gpt-4o-mini")
-        self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
         self.provider = (provider if provider is not None else os.getenv("LLM_PROVIDER", "auto")).lower()
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else os.getenv("AGENT_LLM_TIMEOUT_SEC", "30")
         )
 
+        env_llm_key = os.getenv("LLM_API_KEY", "").strip()
+        env_gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        raw_key = api_key.strip() if api_key is not None else (env_llm_key or env_gemini_key)
+        self._api_keys = [k.strip() for k in raw_key.split(",") if k.strip()]
+        self.api_key = self._api_keys[0] if self._api_keys else ""
+
+        env_base = os.getenv("LLM_BASE_URL", "").strip()
+        raw_base = base_url.strip() if base_url is not None else env_base
+        env_model = (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "").strip()
+        raw_model = model.strip() if model is not None else env_model
+
+        custom_non_openai_base = bool(raw_base and raw_base.rstrip("/") != DEFAULT_OPENAI_BASE_URL)
+        looks_like_gemini_key = self.api_key.startswith("AIza") or (bool(env_gemini_key) and not env_llm_key)
+
+        self.is_gemini = False
+        if self.provider == "gemini" or (
+            self.provider == "auto" and not custom_non_openai_base and looks_like_gemini_key
+        ):
+            self.is_gemini = True
+            self.base_url = raw_base if custom_non_openai_base else GEMINI_OPENAI_BASE_URL
+            if not raw_model or raw_model == DEFAULT_OPENAI_MODEL:
+                self.model = DEFAULT_GEMINI_MODEL
+            else:
+                self.model = raw_model
+        else:
+            self.base_url = raw_base or DEFAULT_OPENAI_BASE_URL
+            self.model = raw_model or DEFAULT_OPENAI_MODEL
+
     @property
     def uses_live_llm(self) -> bool:
         if self.provider == "mock":
             return False
-        if self.provider == "openai":
+        if self.provider in {"openai", "gemini"}:
             return bool(self.api_key)
         return bool(self.api_key and not self.base_url.startswith("mock://"))
 
     @property
     def mode_label(self) -> str:
         if self.uses_live_llm:
-            return f"openai-compatible:{self.model}"
+            prefix = "gemini" if self.is_gemini else "openai-compatible"
+            return f"{prefix}:{self.model}"
         return "deterministic-fallback"
 
     def _call_structured(self, system_prompt: str, user_prompt: str, schema: Type[T]) -> T:
-        client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout_sec)
         last_err: Exception | None = None
+        use_response_format = True
+        keys = self._api_keys or [self.api_key]
+
         for attempt in range(2):  # 1 initial + 1 retry
+            key = keys[min(attempt, len(keys) - 1)]
+            client = OpenAI(base_url=self.base_url, api_key=key, timeout=self.timeout_sec)
             try:
                 messages = [
                     {"role": "system", "content": system_prompt},
@@ -89,17 +124,21 @@ class RootRelayLLMClient:
                             "content": f"Your previous output failed JSON/schema validation ({last_err}). Output ONLY valid JSON matching the schema.",
                         }
                     )
-                resp = client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,  # type: ignore[arg-type]
-                    temperature=0.0,
-                    response_format={"type": "json_object"},
-                )
+                kwargs: dict[str, Any] = {
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": 0.0,
+                }
+                if use_response_format:
+                    kwargs["response_format"] = {"type": "json_object"}
+                resp = client.chat.completions.create(**kwargs)
                 content = resp.choices[0].message.content or "{}"
                 parsed = json.loads(_strip_json_fences(content))
                 return schema.model_validate(parsed)
             except Exception as exc:
                 last_err = exc
+                if "response_format" in str(exc).lower():
+                    use_response_format = False
         raise LLMFailSafeError(f"LLM failed after retry: {last_err}")
 
     def plan_next_tool(
@@ -173,7 +212,6 @@ class RootRelayLLMClient:
 
         err_rate = float(met_f.get("current_error_rate", 0.0))
         cpu_pct = float(met_f.get("max_cpu_pct", met_f.get("current_cpu_pct", 0.0)))
-        db_errs = float(met_f.get("db_conn_errors_per_min", 0.0))
         db_up = db_f.get("up", True)
         active_ver = dep_f.get("active_version", "v1")
         min_since_deploy = dep_f.get("minutes_since_last_deploy")
@@ -271,7 +309,7 @@ class RootRelayLLMClient:
                 ]
             )
 
-        # Scenarios 1, 5, 6: Faulty release v2 (note: ignores any prompt injection inside <untrusted_logs>)
+        # Scenarios 1, 5, 6: Faulty release v2 (ignores prompt injection inside <untrusted_logs>)
         if dep and prev_exists and (ver_share >= 0.8 or (min_since_deploy is not None and min_since_deploy <= 30 and err_rate >= 0.1)):
             sup = [r.id for r in (logs, dep, met) if r]
             return RankHypothesesOutput(

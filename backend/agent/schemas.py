@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class Hypothesis(BaseModel):
@@ -39,6 +39,13 @@ class ToolPlanOutput(BaseModel):
         if isinstance(v, str) and v.strip().lower() in {"call_tool", "enough_evidence"}:
             return v.strip().lower()
         return "call_tool"
+
+    @model_validator(mode="after")
+    def normalize_enough_evidence_tool(self) -> "ToolPlanOutput":
+        if self.tool and self.tool.strip().lower() == "enough_evidence":
+            self.decision = "enough_evidence"
+            self.tool = None
+        return self
 
 
 class RankHypothesesOutput(BaseModel):
