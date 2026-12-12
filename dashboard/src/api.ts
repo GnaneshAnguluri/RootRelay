@@ -8,7 +8,13 @@ import type {
   TelemetryLiveResponse,
 } from "./types";
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "/api";
+const envApiBase = import.meta.env.VITE_API_BASE as string | undefined;
+const API_BASE =
+  envApiBase !== undefined
+    ? envApiBase.replace(/\/+$/, "")
+    : import.meta.env.DEV
+    ? "/api"
+    : "";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {

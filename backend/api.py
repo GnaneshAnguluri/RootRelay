@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -703,3 +704,8 @@ def get_latest_eval() -> dict[str, Any]:
         "data": data,
         "markdown": md_path.read_text(encoding="utf-8") if md_path.exists() else "",
     }
+
+
+_DASHBOARD_DIST = Path(__file__).resolve().parent.parent / "dashboard" / "dist"
+if _DASHBOARD_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(_DASHBOARD_DIST), html=True), name="dashboard")

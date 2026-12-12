@@ -201,3 +201,12 @@ def test_new_api_endpoints_settings_llm_and_gateway():
     r_llm = client.post("/llm/test", json={"mode": "rules"})
     assert r_llm.status_code == 200
     assert r_llm.json()["ok"] is False
+
+    # Verify built dashboard static mount serves HTML at / without shadowing /health
+    r_health = client.get("/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["service"] == "rootrelay-backend"
+
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    assert "RootRelay" in r_root.text
