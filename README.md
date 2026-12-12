@@ -105,7 +105,8 @@ Create `.env` from `.env.example` and add your Gemini key (or comma-separated ke
 
 ```env
 GEMINI_API_KEY=AIza...
-GEMINI_MODEL=gemini-2.5-flash
+# Auto-prefers gemini-4-hydrogen and falls back to gemini-3.8-flash if Hydrogen is unavailable
+GEMINI_MODEL=gemini-4-hydrogen
 LLM_PROVIDER=auto
 ```
 

@@ -84,6 +84,10 @@ def reset_graph_cache() -> None:
 def on_startup() -> None:
     init_db()
     get_graph()
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        client = RootRelayLLMClient()
+        if client.uses_live_llm and client.is_gemini:
+            threading.Thread(target=client.test_connection, daemon=True).start()
 
 
 class CreateIncidentRequest(BaseModel):

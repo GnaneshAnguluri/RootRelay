@@ -8,10 +8,19 @@ import pytest
 
 from backend.agent.llm import (
     DEFAULT_GEMINI_MODEL,
+    FALLBACK_GEMINI_MODEL,
     GEMINI_OPENAI_BASE_URL,
     LLMFailSafeError,
     RootRelayLLMClient,
+    clear_gemini_model_cache,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_gemini_model_cache():
+    clear_gemini_model_cache()
+    yield
+    clear_gemini_model_cache()
 from backend.agent.schemas import ToolPlanOutput
 from backend.evidence.schema import EvidenceRecord
 
@@ -113,3 +122,62 @@ def test_structured_call_retries_once_and_fails_safe(monkeypatch):
     with patch("backend.agent.llm.OpenAI", return_value=bad_openai):
         with pytest.raises(LLMFailSafeError):
             client.plan_next_tool({"name": "Checkout500Spike"}, [_sample_record()], 1, 8)
+
+
+def test_hydrogen_falls_back_to_3_8_flash_in_test_connection(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeHydrogenTest1")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+
+    seen_models: list[str] = []
+
+    class FallbackCompletions:
+        def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            if kwargs["model"] == DEFAULT_GEMINI_MODEL:
+                raise RuntimeError("Error code: 404 - models/gemini-4-hydrogen is not found")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))])
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=FallbackCompletions()))
+    client = RootRelayLLMClient()
+    assert client.model == DEFAULT_GEMINI_MODEL
+    with patch("backend.agent.llm.OpenAI", return_value=fake_openai):
+        res = client.test_connection()
+
+    assert res["ok"] is True
+    assert res["model"] == FALLBACK_GEMINI_MODEL
+    assert seen_models == [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]
+    # Cached for subsequent instances with the same key/base
+    assert RootRelayLLMClient().model == FALLBACK_GEMINI_MODEL
+    assert RootRelayLLMClient().mode_label == f"gemini:{FALLBACK_GEMINI_MODEL}"
+
+
+def test_hydrogen_falls_back_to_3_8_flash_in_structured_call(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeHydrogenTest2")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+
+    seen_models: list[str] = []
+
+    class FallbackStructured:
+        def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            if kwargs["model"] == DEFAULT_GEMINI_MODEL:
+                raise RuntimeError("404 model gemini-4-hydrogen not supported")
+            content = json.dumps(
+                {"decision": "call_tool", "tool": "get_metrics", "args": {"window": "10m"}, "reason": "Check metrics"}
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=FallbackStructured()))
+    client = RootRelayLLMClient()
+    with patch("backend.agent.llm.OpenAI", return_value=fake_openai):
+        plan = client.plan_next_tool({"name": "Checkout500Spike"}, [_sample_record()], 1, 8)
+
+    assert plan.tool == "get_metrics"
+    assert seen_models == [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]
+    assert client.model == FALLBACK_GEMINI_MODEL

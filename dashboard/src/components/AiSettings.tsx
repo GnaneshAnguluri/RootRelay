@@ -6,14 +6,24 @@ import { Button } from "./ui";
 
 const PRESETS = [
   {
-    label: "Google Gemini",
+    label: "Gemini 4 Hydrogen",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/",
-    model: "gemini-2.5-flash",
+    model: "gemini-4-hydrogen",
+  },
+  {
+    label: "Gemini 3.8 Flash",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    model: "gemini-3.8-flash",
+  },
+  {
+    label: "Gemini 3.5 Flash-Lite",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    model: "gemini-3.5-flash-lite",
   },
   {
     label: "TrueFoundry Gateway",
     baseUrl: "https://gateway.truefoundry.example/v1",
-    model: "gemini-2.5-flash",
+    model: "gemini-3.8-flash",
   },
   {
     label: "OpenAI",
@@ -98,7 +108,7 @@ const AiSettingsModal: React.FC<{
   const [baseUrl, setBaseUrl] = useState(
     initial?.runtime.base_url || "https://generativelanguage.googleapis.com/v1beta/openai/"
   );
-  const [model, setModel] = useState(initial?.runtime.model || "gemini-2.5-flash");
+  const [model, setModel] = useState(initial?.runtime.model || initial?.model || "gemini-4-hydrogen");
   const [apiKey, setApiKey] = useState("");
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);

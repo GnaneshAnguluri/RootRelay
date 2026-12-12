@@ -31,7 +31,9 @@ T = TypeVar("T", bound=BaseModel)
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL_CHAIN = (DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL)
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
 
@@ -39,13 +41,31 @@ class LLMFailSafeError(RuntimeError):
     """Raised when an LLM call fails or yields invalid JSON after retry."""
 
 
-_runtime_lock = threading.Lock()
+_runtime_lock = threading.RLock()
 _runtime_llm_override: dict[str, Any] = {
     "mode": "auto",  # auto | browser | rules
     "base_url": "",
     "model": "",
     "api_key": "",
 }
+_resolved_gemini_models: dict[tuple[str, str], str] = {}
+
+
+def _gemini_cache_key(base_url: str, api_key: str) -> tuple[str, str]:
+    return (base_url.rstrip("/"), api_key[:16])
+
+
+def clear_gemini_model_cache() -> None:
+    """Clear the cached Hydrogen -> 3.8 Flash availability resolution."""
+    with _runtime_lock:
+        _resolved_gemini_models.clear()
+
+
+def _record_resolved_gemini_model(base_url: str, api_key: str, model_id: str) -> None:
+    if not api_key:
+        return
+    with _runtime_lock:
+        _resolved_gemini_models[_gemini_cache_key(base_url, api_key)] = model_id
 
 
 def set_runtime_llm_config(
@@ -59,6 +79,7 @@ def set_runtime_llm_config(
         _runtime_llm_override["base_url"] = base_url.strip()
         _runtime_llm_override["model"] = model.strip()
         _runtime_llm_override["api_key"] = api_key.strip()
+        _resolved_gemini_models.clear()
         return get_runtime_llm_config()
 
 
@@ -174,18 +195,44 @@ class RootRelayLLMClient:
         )
 
         self.is_gemini = False
+        self._auto_fallback = False
         if self.provider == "gemini" or (
             self.provider == "auto" and not custom_non_openai_base and looks_like_gemini_key
         ):
             self.is_gemini = True
             self.base_url = raw_base if custom_non_openai_base else GEMINI_OPENAI_BASE_URL
-            if not raw_model or raw_model == DEFAULT_OPENAI_MODEL:
-                self.model = DEFAULT_GEMINI_MODEL
+            if not raw_model or raw_model in {"auto", DEFAULT_OPENAI_MODEL}:
+                self._base_model = DEFAULT_GEMINI_MODEL
             else:
-                self.model = raw_model
+                self._base_model = raw_model
+            self._auto_fallback = self._base_model == DEFAULT_GEMINI_MODEL
         else:
             self.base_url = raw_base or DEFAULT_OPENAI_BASE_URL
-            self.model = raw_model or DEFAULT_OPENAI_MODEL
+            self._base_model = raw_model or DEFAULT_OPENAI_MODEL
+
+    @property
+    def model(self) -> str:
+        """Active model ID (automatically uses resolved fallback when Hydrogen is unavailable)."""
+        if self._auto_fallback and self.api_key:
+            with _runtime_lock:
+                resolved = _resolved_gemini_models.get(_gemini_cache_key(self.base_url, self.api_key))
+            if resolved:
+                return resolved
+        return self._base_model
+
+    @model.setter
+    def model(self, value: str) -> None:
+        self._base_model = value
+
+    def _candidate_models(self) -> list[str]:
+        active = self.model
+        if not self._auto_fallback:
+            return [active]
+        ordered = [active]
+        for cand in GEMINI_MODEL_CHAIN:
+            if cand not in ordered:
+                ordered.append(cand)
+        return ordered
 
     @property
     def uses_live_llm(self) -> bool:
@@ -211,69 +258,107 @@ class RootRelayLLMClient:
                 "latency_ms": 0,
                 "error": "No LLM API key configured (running in rule-based fallback mode)",
             }
-        t0 = time.perf_counter()
-        try:
-            client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=min(self.timeout_sec, 15.0))
-            resp = client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": 'Reply with JSON {"ok": true}'}],
-                temperature=0.0,
-                max_tokens=30,
-            )
-            ms = round((time.perf_counter() - t0) * 1000)
-            _ = resp.choices[0].message.content
-            return {
-                "ok": True,
-                "model": self.model,
-                "provider": "gemini" if self.is_gemini else "openai-compatible",
-                "latency_ms": ms,
-                "error": None,
-            }
-        except Exception as exc:
-            ms = round((time.perf_counter() - t0) * 1000)
-            return {
-                "ok": False,
-                "model": self.model,
-                "provider": "gemini" if self.is_gemini else "openai-compatible",
-                "latency_ms": ms,
-                "error": str(exc),
-            }
+        provider_label = "gemini" if self.is_gemini else "openai-compatible"
+        last_err: Exception | None = None
+        last_ms = 0
+        last_model = self.model
+        for candidate_model in self._candidate_models():
+            t0 = time.perf_counter()
+            last_model = candidate_model
+            try:
+                client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=min(self.timeout_sec, 15.0))
+                resp = client.chat.completions.create(
+                    model=candidate_model,
+                    messages=[{"role": "user", "content": 'Reply with JSON {"ok": true}'}],
+                    temperature=0.0,
+                    max_tokens=30,
+                )
+                last_ms = round((time.perf_counter() - t0) * 1000)
+                _ = resp.choices[0].message.content
+                if self._auto_fallback:
+                    _record_resolved_gemini_model(self.base_url, self.api_key, candidate_model)
+                return {
+                    "ok": True,
+                    "model": candidate_model,
+                    "provider": provider_label,
+                    "latency_ms": last_ms,
+                    "error": None,
+                }
+            except Exception as exc:
+                last_ms = round((time.perf_counter() - t0) * 1000)
+                last_err = exc
+        return {
+            "ok": False,
+            "model": last_model,
+            "provider": provider_label,
+            "latency_ms": last_ms,
+            "error": str(last_err) if last_err else "Connection test failed",
+        }
 
     def _call_structured(self, system_prompt: str, user_prompt: str, schema: Type[T]) -> T:
         last_err: Exception | None = None
-        use_response_format = True
         keys = self._api_keys or [self.api_key]
+        candidates = self._candidate_models()
 
-        for attempt in range(2):  # 1 initial + 1 retry
-            key = keys[min(attempt, len(keys) - 1)]
-            client = OpenAI(base_url=self.base_url, api_key=key, timeout=self.timeout_sec)
-            try:
+        for cand_idx, candidate_model in enumerate(candidates):
+            has_fallback = cand_idx < len(candidates) - 1
+            use_response_format = True
+            parse_err: Exception | None = None
+
+            for attempt in range(2):  # 1 initial + 1 retry on same model
+                key = keys[min(attempt, len(keys) - 1)]
+                client = OpenAI(base_url=self.base_url, api_key=key, timeout=self.timeout_sec)
                 messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ]
-                if attempt == 1 and last_err is not None:
+                if attempt == 1 and parse_err is not None:
                     messages.append(
                         {
                             "role": "user",
-                            "content": f"Your previous output failed JSON/schema validation ({last_err}). Output ONLY valid JSON matching the schema.",
+                            "content": f"Your previous output failed JSON/schema validation ({parse_err}). Output ONLY valid JSON matching the schema.",
                         }
                     )
                 kwargs: dict[str, Any] = {
-                    "model": self.model,
+                    "model": candidate_model,
                     "messages": messages,
                     "temperature": 0.0,
                 }
                 if use_response_format:
                     kwargs["response_format"] = {"type": "json_object"}
-                resp = client.chat.completions.create(**kwargs)
-                content = resp.choices[0].message.content or "{}"
-                parsed = extract_json_object(content)
-                return schema.model_validate(parsed)
-            except Exception as exc:
-                last_err = exc
-                if "response_format" in str(exc).lower():
-                    use_response_format = False
+                try:
+                    resp = client.chat.completions.create(**kwargs)
+                except Exception as api_exc:
+                    last_err = api_exc
+                    err_low = str(api_exc).lower()
+                    if "response_format" in err_low and use_response_format:
+                        use_response_format = False
+                        continue
+                    # Model missing/unavailable fails over immediately to fallback (gemini-3.8-flash);
+                    # other API errors rotate key if present or fail over after retrying.
+                    model_unavailable = any(
+                        tok in err_low
+                        for tok in ("404", "not found", "not_found", "does not exist", "unsupported", "permission")
+                    )
+                    if has_fallback and (model_unavailable or attempt == 1 or len(keys) == 1):
+                        break
+                    continue
+
+                try:
+                    content = resp.choices[0].message.content or "{}"
+                    parsed = extract_json_object(content)
+                    validated = schema.model_validate(parsed)
+                    if self._auto_fallback:
+                        _record_resolved_gemini_model(self.base_url, self.api_key, candidate_model)
+                    return validated
+                except Exception as exc:
+                    parse_err = exc
+                    last_err = exc
+
+            # Only fall back to next model if the API call itself failed, not if a healthy model emitted bad JSON
+            if parse_err is not None:
+                raise LLMFailSafeError(f"LLM failed after retry: {last_err}")
+
         raise LLMFailSafeError(f"LLM failed after retry: {last_err}")
 
     def plan_next_tool(
