@@ -17,15 +17,25 @@ class IncidentEventBus:
         self._history: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(list)
 
-    def publish(self, incident_id: str, event_type: str, category: str, title: str, detail: str = "", data: dict[str, Any] | None = None) -> dict[str, Any]:
+    def publish(
+        self,
+        incident_id: str,
+        event_type: str,
+        category: str,
+        title: str,
+        detail: str = "",
+        data: dict[str, Any] | None = None,
+        by: str | None = None,
+    ) -> dict[str, Any]:
         payload = {
             "ts": utc_iso(),
             "incident_id": incident_id,
             "type": event_type,
-            "category": category,  # read | blocked | approval | executed | verified | escalated | info
+            "category": category,  # read | blocked | approval | executed | verified | escalated | info | plan
             "title": title,
             "detail": detail,
             "data": data or {},
+            **({"by": by} if by else {}),
         }
         with self._lock:
             self._history[incident_id].append(payload)

@@ -118,9 +118,10 @@ export interface TimelineEvent {
   ts: string;
   incident_id: string;
   type: string;
-  category: "read" | "blocked" | "approval" | "executed" | "verified" | "escalated" | "info";
+  category: "read" | "blocked" | "approval" | "executed" | "verified" | "escalated" | "info" | "plan";
   title: string;
   detail: string;
+  by?: "llm" | "rules" | "system";
   data?: Record<string, unknown>;
 }
 
@@ -184,6 +185,17 @@ export interface IncidentDetailData {
   };
 }
 
+export interface MetricPoint {
+  ts: string;
+  ts_epoch: number;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  p95_latency_ms: number;
+  cpu_pct: number;
+  db_conn_errors_per_min: number;
+}
+
 export interface LiveMetricsResponse {
   metrics: {
     version?: string;
@@ -196,13 +208,7 @@ export interface LiveMetricsResponse {
       db_conn_errors_per_min: number;
       requests_30s: number;
     };
-    series?: {
-      ts: string;
-      ts_epoch: number;
-      error_rate: number;
-      p95_latency_ms: number;
-      cpu_pct: number;
-    }[];
+    series?: MetricPoint[];
   };
   health: {
     status?: string;
@@ -213,5 +219,50 @@ export interface LiveMetricsResponse {
   releases: {
     active_version?: string;
     previous_version?: string | null;
+  };
+}
+
+export interface TelemetryLiveResponse extends LiveMetricsResponse {
+  logs: {
+    ts: string;
+    level: string;
+    version: string;
+    route: string;
+    status: number;
+    msg: string;
+    trace_id: string;
+  }[];
+  db_health: {
+    up: boolean;
+    ping_ms?: number | null;
+    active_connections?: number;
+    engine?: string;
+    error?: string | null;
+  };
+  releases: {
+    active_version?: string;
+    previous_version?: string | null;
+    releases?: {
+      id: string;
+      version: string;
+      deployed_at: string;
+      author: string;
+      commit_msg: string;
+      kind?: string;
+    }[];
+  };
+  logs_blind: boolean;
+}
+
+export interface LlmStatusResponse {
+  configured: boolean;
+  model: string | null;
+  provider: string;
+  mode_label: string;
+  runtime: {
+    mode: "auto" | "browser" | "rules";
+    base_url: string;
+    model: string;
+    has_runtime_key: boolean;
   };
 }

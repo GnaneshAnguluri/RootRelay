@@ -1,8 +1,11 @@
 import type {
   EvidenceRecord,
+  GateDecisionType,
   IncidentDetailData,
   IncidentSummary,
   LiveMetricsResponse,
+  LlmStatusResponse,
+  TelemetryLiveResponse,
 } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "/api";
@@ -72,13 +75,104 @@ export async function fetchLiveMetrics(): Promise<LiveMetricsResponse> {
   return await req<LiveMetricsResponse>("/metrics/live");
 }
 
+export async function fetchTelemetryLive(): Promise<TelemetryLiveResponse> {
+  return await req<TelemetryLiveResponse>("/telemetry/live");
+}
+
 export async function fetchLatestEval(): Promise<{
   available: boolean;
   file?: string;
-  data?: Record<string, unknown>;
+  data?: {
+    generated_at?: string;
+    llm_mode?: string;
+    runs_per_scenario?: number;
+    summary?: {
+      rootrelay: Record<string, number | string | null>;
+      baseline: Record<string, number | string | null>;
+    };
+  };
   markdown?: string;
 }> {
   return await req("/eval/latest");
+}
+
+export async function fetchLlmStatus(): Promise<LlmStatusResponse> {
+  return await req<LlmStatusResponse>("/llm/status");
+}
+
+export async function saveLlmConfig(payload: {
+  mode: "auto" | "browser" | "rules";
+  base_url: string;
+  model: string;
+  api_key: string;
+}): Promise<LlmStatusResponse> {
+  return await req<LlmStatusResponse>("/llm/config", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testLlmConnection(payload?: {
+  mode?: "auto" | "browser" | "rules";
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+}): Promise<{
+  ok: boolean;
+  model: string | null;
+  provider: string;
+  latency_ms: number;
+  error: string | null;
+}> {
+  return await req("/llm/test", {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function fetchSettings(): Promise<{ pace: "fast" | "realtime" }> {
+  return await req("/settings");
+}
+
+export async function updateSettings(pace: "fast" | "realtime"): Promise<{ pace: "fast" | "realtime" }> {
+  return await req("/settings", {
+    method: "POST",
+    body: JSON.stringify({ pace }),
+  });
+}
+
+export async function fetchGatewayCatalog(): Promise<{
+  actions: Record<
+    string,
+    {
+      targets: string[];
+      roles: string[];
+      risk: string;
+      blast_radius: string;
+      requires: Record<string, unknown>[];
+    }
+  >;
+}> {
+  return await req("/gateway/catalog");
+}
+
+export async function evaluateGateway(payload: {
+  incident_id: string;
+  action: string;
+  target: string;
+  role: "viewer" | "oncall" | "admin";
+}): Promise<{
+  decision: GateDecisionType;
+  reasons: string[];
+  failed_rules: string[];
+  passed_rules: string[];
+  risk: string;
+  blast_radius: string;
+}> {
+  return await req("/gateway/evaluate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function getIncidentStreamUrl(incidentId: string): string {

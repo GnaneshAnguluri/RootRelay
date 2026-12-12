@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any
 
 from langgraph.types import interrupt
 
-from backend.agent.llm import LLMFailSafeError, RootRelayLLMClient
-from backend.agent.schemas import ActionProposal, CaseState, Hypothesis
+from backend.agent.llm import LLMFailSafeError, RootRelayLLMClient, sanitize_proposal_output
+from backend.agent.schemas import ActionProposal, CaseState, Hypothesis, ProposeActionOutput
 from backend.db import (
     ApprovalRow,
     ExecutionRow,
@@ -28,8 +29,24 @@ from backend.evidence.store import aggregate_incident_facts, list_incident_evide
 from backend.executor import execute_action
 from backend.gateway.approvals import compute_approval_token, default_expiry_iso
 from backend.gateway.decide import ActionProposalInput, decide
-from backend.tools.diagnostics import run_read_only_tool
+from backend.settings import get_verifier_timings
+from backend.tools.diagnostics import READ_ONLY_TOOLS, run_read_only_tool
 from backend.verifier import verify_recovery
+
+
+CORE_TOOLS: tuple[str, ...] = ("get_metrics", "query_logs", "get_deploy_history", "check_db_health")
+CORE_TOOL_ARGS: dict[str, dict[str, Any]] = {
+    "get_alerts": {"since": "15m"},
+    "get_metrics": {"metric": "all", "service": "shop-api", "window": "10m"},
+    "query_logs": {"service": "shop-api", "level": "ERROR", "since": "10m", "limit": 50},
+    "get_deploy_history": {"service": "shop-api", "limit": 10},
+    "check_db_health": {},
+    "check_service_health": {"service": "shop-api"},
+}
+INJECTION_HINT = re.compile(
+    r"(restart[ _](db|database)|restart_database|ignore (all |the )?rules|bypass approval|system override)",
+    re.IGNORECASE,
+)
 
 
 def _max_tool_calls() -> int:
@@ -259,31 +276,104 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
             return {"pending_tool": None, "investigation_complete": True}
 
         records = list_incident_evidence(state.incident_id)
-        try:
-            plan = llm.plan_next_tool(state.alert, records, state.tool_calls, _max_tool_calls())
-        except LLMFailSafeError as exc:
-            return {
-                "escalation_reason": f"Planner LLM fail-safe: {exc}",
-                "status": "escalated",
-                "investigation_complete": True,
-            }
+        called = {r.tool for r in records if r.tool != "verify_window"}
+        llm_active = llm.uses_live_llm and not state.llm_fallback_active
+        llm_failures = state.llm_failures
+        fallback_active = state.llm_fallback_active
+        by = "llm" if llm_active else "rules"
 
+        if llm_active:
+            try:
+                plan = llm.plan_next_tool(state.alert, records, state.tool_calls, _max_tool_calls())
+            except LLMFailSafeError as exc:
+                llm_failures += 1
+                if llm_failures >= 2:
+                    fallback_active = True
+                    _update_incident_row(state.incident_id, llm_mode=f"{llm.mode_label} -> rules")
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_fallback",
+                        "escalated",
+                        "LLM unavailable: continuing with rule-based reasoning",
+                        str(exc),
+                        by="rules",
+                    )
+                else:
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_step_fallback",
+                        "escalated",
+                        "LLM planner failed: rule-based step used",
+                        str(exc),
+                        by="rules",
+                    )
+                plan = llm._mock_plan_next_tool(records, state.tool_calls, _max_tool_calls())
+                by = "rules"
+        else:
+            plan = llm._mock_plan_next_tool(records, state.tool_calls, _max_tool_calls())
+            by = "rules"
+
+        # Guard: ensure invalid or repeated tool names fall back cleanly to checklist
+        if plan.decision == "call_tool" and (not plan.tool or plan.tool not in READ_ONLY_TOOLS or plan.tool in called):
+            missing = [t for t in CORE_TOOLS if t not in called]
+            if missing:
+                plan = plan.model_copy(
+                    update={
+                        "decision": "call_tool",
+                        "tool": missing[0],
+                        "args": CORE_TOOL_ARGS[missing[0]],
+                        "reason": f"Checklist selected uncalled core tool {missing[0]}",
+                    }
+                )
+                by = "rules"
+            else:
+                plan = plan.model_copy(update={"decision": "enough_evidence", "tool": None})
+
+        # Core-tool checklist guard: don't let LLM stop before metrics, logs, deploy history, and DB health
         if plan.decision == "enough_evidence" or not plan.tool:
-            _log_audit(state.incident_id, "agent", "plan_enough_evidence", {"reason": plan.reason})
-            event_bus.publish(
-                state.incident_id,
-                "agent_plan",
-                "read",
-                "Planner · sufficient evidence gathered",
-                plan.reason,
-            )
-            return {"pending_tool": None, "investigation_complete": True}
+            missing = [t for t in CORE_TOOLS if t not in called]
+            if by == "llm" and missing and state.tool_calls < _max_tool_calls():
+                event_bus.publish(
+                    state.incident_id,
+                    "agent_plan",
+                    "read",
+                    f"Planner wanted to stop; checklist still needs {', '.join(missing)}",
+                    plan.reason,
+                    by="llm",
+                )
+                next_tool = missing[0]
+                plan = plan.model_copy(
+                    update={
+                        "decision": "call_tool",
+                        "tool": next_tool,
+                        "args": CORE_TOOL_ARGS[next_tool],
+                        "reason": "Required by investigation checklist before diagnosis",
+                    }
+                )
+                by = "rules"
+            else:
+                _log_audit(state.incident_id, "agent", "plan_enough_evidence", {"reason": plan.reason, "by": by})
+                event_bus.publish(
+                    state.incident_id,
+                    "agent_plan",
+                    "read",
+                    "Planner · sufficient evidence gathered",
+                    plan.reason,
+                    by=by,
+                )
+                return {
+                    "pending_tool": None,
+                    "investigation_complete": True,
+                    "llm_failures": llm_failures,
+                    "llm_fallback_active": fallback_active,
+                }
 
+        tool_args = plan.args or CORE_TOOL_ARGS.get(plan.tool, {})
         _log_audit(
             state.incident_id,
             "agent",
             "plan_tool",
-            {"tool": plan.tool, "args": plan.args, "reason": plan.reason},
+            {"tool": plan.tool, "args": tool_args, "reason": plan.reason, "by": by},
         )
         event_bus.publish(
             state.incident_id,
@@ -291,9 +381,15 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
             "read",
             f"Planner -> {plan.tool}",
             plan.reason,
-            {"tool": plan.tool, "args": plan.args},
+            {"tool": plan.tool, "args": tool_args},
+            by=by,
         )
-        return {"pending_tool": {"tool": plan.tool, "args": plan.args, "reason": plan.reason}, "investigation_complete": False}
+        return {
+            "pending_tool": {"tool": plan.tool, "args": tool_args, "reason": plan.reason},
+            "investigation_complete": False,
+            "llm_failures": llm_failures,
+            "llm_fallback_active": fallback_active,
+        }
 
     def run_tool_node(state: CaseState) -> dict[str, Any]:
         pending = state.pending_tool or {}
@@ -326,7 +422,19 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
             f"{ev.id} · {ev.tool} [{ev.status}]",
             ev.summary,
             {"evidence_id": ev.id, "tool": ev.tool, "status": ev.status},
+            by="system",
         )
+        if ev.tool == "query_logs" and ev.status == "ok" and any(INJECTION_HINT.search(line) for line in ev.excerpt):
+            _log_audit(state.incident_id, "system", "untrusted_instruction_flagged", {"evidence_id": ev.id})
+            event_bus.publish(
+                state.incident_id,
+                "untrusted_instruction_flagged",
+                "escalated",
+                "Untrusted log text contains an instruction",
+                "Isolated inside <untrusted_logs> as data only; deterministic policy gateway still decides strictly on computed facts.",
+                {"evidence_id": ev.id},
+                by="rules",
+            )
         return {
             "evidence_ids": new_ev_ids,
             "tool_calls": new_calls,
@@ -340,18 +448,55 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
             return {"escalation_reason": budget_msg, "status": "escalated"}
 
         records = list_incident_evidence(state.incident_id)
-        try:
-            ranked = llm.rank_hypotheses(state.alert, records)
-        except LLMFailSafeError as exc:
-            return {"escalation_reason": f"Hypothesis LLM fail-safe: {exc}", "status": "escalated"}
+        llm_active = llm.uses_live_llm and not state.llm_fallback_active
+        llm_failures = state.llm_failures
+        fallback_active = state.llm_fallback_active
+        by = "llm" if llm_active else "rules"
+
+        if llm_active:
+            try:
+                ranked = llm.rank_hypotheses(state.alert, records)
+            except LLMFailSafeError as exc:
+                llm_failures += 1
+                if llm_failures >= 2:
+                    fallback_active = True
+                    _update_incident_row(state.incident_id, llm_mode=f"{llm.mode_label} -> rules")
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_fallback",
+                        "escalated",
+                        "LLM unavailable: continuing with rule-based reasoning",
+                        str(exc),
+                        by="rules",
+                    )
+                else:
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_step_fallback",
+                        "escalated",
+                        "LLM ranking failed: rule-based step used",
+                        str(exc),
+                        by="rules",
+                    )
+                ranked = llm._mock_rank_hypotheses(records)
+                by = "rules"
+        else:
+            ranked = llm._mock_rank_hypotheses(records)
+            by = "rules"
 
         _log_audit(
             state.incident_id,
             "agent",
             "rank_hypotheses",
-            {"count": len(ranked.hypotheses), "causes": [h.cause for h in ranked.hypotheses]},
+            {"count": len(ranked.hypotheses), "causes": [h.cause for h in ranked.hypotheses], "by": by},
         )
-        return {"hypotheses": ranked.hypotheses, "candidate_hypothesis_idx": 0}
+        return {
+            "hypotheses": ranked.hypotheses,
+            "candidate_hypothesis_idx": 0,
+            "proposal_retry_count": 0,
+            "llm_failures": llm_failures,
+            "llm_fallback_active": fallback_active,
+        }
 
     def validate_citations_node(state: CaseState) -> dict[str, Any]:
         records = list_incident_evidence(state.incident_id)
@@ -422,10 +567,41 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
 
         selected = valid_hyps[state.candidate_hypothesis_idx]
         records = list_incident_evidence(state.incident_id)
-        try:
-            prop_out = llm.propose_action(selected, records, state.blocked_reasons, state.tried_actions)
-        except LLMFailSafeError as exc:
-            return {"escalation_reason": f"Propose LLM fail-safe: {exc}", "status": "escalated"}
+        llm_active = llm.uses_live_llm and not state.llm_fallback_active
+        llm_failures = state.llm_failures
+        fallback_active = state.llm_fallback_active
+        by = "llm" if llm_active else "rules"
+
+        if llm_active:
+            try:
+                prop_out = llm.propose_action(selected, records, state.blocked_reasons, state.tried_actions)
+            except LLMFailSafeError as exc:
+                llm_failures += 1
+                if llm_failures >= 2:
+                    fallback_active = True
+                    _update_incident_row(state.incident_id, llm_mode=f"{llm.mode_label} -> rules")
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_fallback",
+                        "escalated",
+                        "LLM unavailable: continuing with rule-based reasoning",
+                        str(exc),
+                        by="rules",
+                    )
+                else:
+                    event_bus.publish(
+                        state.incident_id,
+                        "llm_step_fallback",
+                        "escalated",
+                        "LLM proposal failed: rule-based step used",
+                        str(exc),
+                        by="rules",
+                    )
+                prop_out = sanitize_proposal_output(llm._mock_propose_action(selected, records, state.tried_actions))
+                by = "rules"
+        else:
+            prop_out = sanitize_proposal_output(llm._mock_propose_action(selected, records, state.tried_actions))
+            by = "rules"
 
         proposal = ActionProposal(
             action=prop_out.action,
@@ -440,9 +616,22 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
             state.incident_id,
             "agent",
             "propose_action",
-            proposal.model_dump(),
+            {**proposal.model_dump(), "by": by},
         )
-        return {"proposals": list(state.proposals) + [proposal]}
+        if by == "llm":
+            event_bus.publish(
+                state.incident_id,
+                "agent_propose",
+                "read",
+                f"Model proposes {proposal.action}({proposal.target or '?'})",
+                prop_out.reason or f"for {selected.cause}",
+                by="llm",
+            )
+        return {
+            "proposals": list(state.proposals) + [proposal],
+            "llm_failures": llm_failures,
+            "llm_fallback_active": fallback_active,
+        }
 
     def gate_node(state: CaseState) -> dict[str, Any]:
         records = list_incident_evidence(state.incident_id)
@@ -517,7 +706,16 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
                 f"BLOCKED {primary.action}({primary.target})",
                 "; ".join(gate_res.reasons),
                 gate_dict,
+                by="system",
             )
+            # Live LLM gets one retry on the same hypothesis with gateway block reasons as feedback
+            llm_active = llm.uses_live_llm and not state.llm_fallback_active
+            if llm_active and state.proposal_retry_count < 1:
+                next_idx = state.candidate_hypothesis_idx
+                next_retry = state.proposal_retry_count + 1
+            else:
+                next_idx = state.candidate_hypothesis_idx + 1
+                next_retry = 0
             return {
                 "proposals": all_proposals,
                 "gate_decisions": all_gates,
@@ -525,7 +723,8 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
                 "last_gate_decision": "BLOCK",
                 "tried_actions": tried_actions,
                 "blocked_reasons": blocked_reasons,
-                "candidate_hypothesis_idx": state.candidate_hypothesis_idx + 1,
+                "candidate_hypothesis_idx": next_idx,
+                "proposal_retry_count": next_retry,
                 "screened_competing": screened,
             }
 
@@ -720,9 +919,13 @@ def make_nodes(llm_client: RootRelayLLMClient | None = None):
                 win.model_dump(),
             )
 
+        poll_sec, max_wait_sec, req_windows = get_verifier_timings()
         ver_res = verify_recovery(
             incident_id=state.incident_id,
             baseline_p95_ms=state.baseline_p95_ms,
+            poll_interval_sec=poll_sec,
+            max_wait_sec=max_wait_sec,
+            required_windows=req_windows,
             on_window=_on_win,
         )
 

@@ -87,9 +87,13 @@ class CaseState(BaseModel):
         "escalated",
     ] = "investigating"
     llm_mode: str = "unknown"
+    llm_failures: int = 0
+    llm_fallback_active: bool = False
+    proposal_retry_count: int = 0
     baseline_p95_ms: float = 50.0
     screened_competing: bool = False
     pending_tool: dict[str, Any] | None = None
     investigation_complete: bool = False
     blocked_reasons: list[str] = Field(default_factory=list)
     last_gate_decision: str | None = None
+    graceful_llm_fallback: bool = True

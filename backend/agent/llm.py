@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from typing import Any, Type, TypeVar
 
 from openai import OpenAI
@@ -37,12 +39,77 @@ class LLMFailSafeError(RuntimeError):
     """Raised when an LLM call fails or yields invalid JSON after retry."""
 
 
-def _strip_json_fences(raw: str) -> str:
+_runtime_lock = threading.Lock()
+_runtime_llm_override: dict[str, Any] = {
+    "mode": "auto",  # auto | browser | rules
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+}
+
+
+def set_runtime_llm_config(
+    mode: str = "auto",
+    base_url: str = "",
+    model: str = "",
+    api_key: str = "",
+) -> dict[str, Any]:
+    with _runtime_lock:
+        _runtime_llm_override["mode"] = mode if mode in {"auto", "browser", "rules"} else "auto"
+        _runtime_llm_override["base_url"] = base_url.strip()
+        _runtime_llm_override["model"] = model.strip()
+        _runtime_llm_override["api_key"] = api_key.strip()
+        return get_runtime_llm_config()
+
+
+def get_runtime_llm_config() -> dict[str, Any]:
+    with _runtime_lock:
+        return {
+            "mode": _runtime_llm_override["mode"],
+            "base_url": _runtime_llm_override["base_url"],
+            "model": _runtime_llm_override["model"],
+            "has_runtime_key": bool(_runtime_llm_override["api_key"]),
+        }
+
+
+def extract_json_object(raw: str) -> Any:
+    """Extract JSON from fenced blocks or prose-wrapped responses."""
     text = raw.strip()
-    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    return text
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    src = match.group(1).strip() if match else text
+    try:
+        return json.loads(src)
+    except json.JSONDecodeError:
+        start = src.find("{")
+        end = src.rfind("}")
+        if start >= 0 and end > start:
+            return json.loads(src[start : end + 1])
+        raise
+
+
+def sanitize_proposal_output(prop: ProposeActionOutput) -> ProposeActionOutput:
+    """Keep only known executor parameters in safe bounded ranges."""
+    clean_params: dict[str, Any] = {}
+    raw = prop.params or {}
+    if prop.action == "scale_up":
+        try:
+            w = round(float(raw.get("workers", 2)))
+        except Exception:
+            w = 2
+        clean_params["workers"] = max(2, min(4, int(w)))
+    elif prop.action == "rollback_deployment" and isinstance(raw.get("target_version"), str):
+        clean_params["target_version"] = raw["target_version"].strip()[:20]
+
+    return prop.model_copy(
+        update={
+            "action": prop.action.strip()[:60],
+            "target": prop.target.strip()[:60],
+            "params": clean_params,
+            "evidence_ids": [eid.strip() for eid in prop.evidence_ids if isinstance(eid, str) and eid.strip()][:8],
+            "expected_impact": (prop.expected_impact or "Not stated").strip()[:240],
+            "reason": (prop.reason or "").strip()[:240],
+        }
+    )
 
 
 class RootRelayLLMClient:
@@ -56,24 +123,55 @@ class RootRelayLLMClient:
         provider: str | None = None,
         timeout_sec: float | None = None,
     ) -> None:
-        self.provider = (provider if provider is not None else os.getenv("LLM_PROVIDER", "auto")).lower()
+        with _runtime_lock:
+            rt = dict(_runtime_llm_override)
+
+        env_provider = os.getenv("LLM_PROVIDER", "auto").lower()
+        if provider is not None:
+            self.provider = provider.lower()
+        elif rt["mode"] == "rules":
+            self.provider = "mock"
+        elif rt["mode"] == "browser" and rt["api_key"]:
+            self.provider = "auto"
+        else:
+            self.provider = env_provider
+
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else os.getenv("AGENT_LLM_TIMEOUT_SEC", "30")
         )
 
         env_llm_key = os.getenv("LLM_API_KEY", "").strip()
         env_gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-        raw_key = api_key.strip() if api_key is not None else (env_llm_key or env_gemini_key)
+        if api_key is not None:
+            raw_key = api_key.strip()
+        elif rt["mode"] == "browser" and rt["api_key"]:
+            raw_key = rt["api_key"]
+        else:
+            raw_key = env_llm_key or env_gemini_key
+
         self._api_keys = [k.strip() for k in raw_key.split(",") if k.strip()]
         self.api_key = self._api_keys[0] if self._api_keys else ""
 
         env_base = os.getenv("LLM_BASE_URL", "").strip()
-        raw_base = base_url.strip() if base_url is not None else env_base
+        if base_url is not None:
+            raw_base = base_url.strip()
+        elif rt["mode"] == "browser" and rt["base_url"]:
+            raw_base = rt["base_url"]
+        else:
+            raw_base = env_base
+
         env_model = (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "").strip()
-        raw_model = model.strip() if model is not None else env_model
+        if model is not None:
+            raw_model = model.strip()
+        elif rt["mode"] == "browser" and rt["model"]:
+            raw_model = rt["model"]
+        else:
+            raw_model = env_model
 
         custom_non_openai_base = bool(raw_base and raw_base.rstrip("/") != DEFAULT_OPENAI_BASE_URL)
-        looks_like_gemini_key = self.api_key.startswith("AIza") or (bool(env_gemini_key) and not env_llm_key)
+        looks_like_gemini_key = self.api_key.startswith("AIza") or (
+            bool(env_gemini_key) and not env_llm_key and rt["mode"] != "browser"
+        )
 
         self.is_gemini = False
         if self.provider == "gemini" or (
@@ -104,6 +202,43 @@ class RootRelayLLMClient:
             return f"{prefix}:{self.model}"
         return "deterministic-fallback"
 
+    def test_connection(self) -> dict[str, Any]:
+        if not self.uses_live_llm:
+            return {
+                "ok": False,
+                "model": None,
+                "provider": "rules",
+                "latency_ms": 0,
+                "error": "No LLM API key configured (running in rule-based fallback mode)",
+            }
+        t0 = time.perf_counter()
+        try:
+            client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=min(self.timeout_sec, 15.0))
+            resp = client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": 'Reply with JSON {"ok": true}'}],
+                temperature=0.0,
+                max_tokens=30,
+            )
+            ms = round((time.perf_counter() - t0) * 1000)
+            _ = resp.choices[0].message.content
+            return {
+                "ok": True,
+                "model": self.model,
+                "provider": "gemini" if self.is_gemini else "openai-compatible",
+                "latency_ms": ms,
+                "error": None,
+            }
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": False,
+                "model": self.model,
+                "provider": "gemini" if self.is_gemini else "openai-compatible",
+                "latency_ms": ms,
+                "error": str(exc),
+            }
+
     def _call_structured(self, system_prompt: str, user_prompt: str, schema: Type[T]) -> T:
         last_err: Exception | None = None
         use_response_format = True
@@ -133,7 +268,7 @@ class RootRelayLLMClient:
                     kwargs["response_format"] = {"type": "json_object"}
                 resp = client.chat.completions.create(**kwargs)
                 content = resp.choices[0].message.content or "{}"
-                parsed = json.loads(_strip_json_fences(content))
+                parsed = extract_json_object(content)
                 return schema.model_validate(parsed)
             except Exception as exc:
                 last_err = exc
@@ -156,7 +291,19 @@ class RootRelayLLMClient:
     def rank_hypotheses(self, alert: dict[str, Any], records: list[EvidenceRecord]) -> RankHypothesesOutput:
         if self.uses_live_llm:
             prompt = build_rank_prompt(alert, records)
-            return self._call_structured(RANK_SYSTEM_PROMPT, prompt, RankHypothesesOutput)
+            out = self._call_structured(RANK_SYSTEM_PROMPT, prompt, RankHypothesesOutput)
+            clamped = [
+                h.model_copy(
+                    update={
+                        "cause": h.cause.strip()[:80] or "Unnamed cause",
+                        "description": h.description.strip()[:400],
+                        "confidence": round(min(1.0, max(0.0, float(h.confidence))), 2),
+                    }
+                )
+                for h in out.hypotheses[:4]
+            ]
+            clamped.sort(key=lambda h: h.confidence, reverse=True)
+            return RankHypothesesOutput(hypotheses=clamped)
         return self._mock_rank_hypotheses(records)
 
     def propose_action(
@@ -168,8 +315,9 @@ class RootRelayLLMClient:
     ) -> ProposeActionOutput:
         if self.uses_live_llm:
             prompt = build_propose_prompt(hypothesis.model_dump(), records, blocked_reasons, tried_actions)
-            return self._call_structured(PROPOSE_SYSTEM_PROMPT, prompt, ProposeActionOutput)
-        return self._mock_propose_action(hypothesis, records, tried_actions)
+            raw_prop = self._call_structured(PROPOSE_SYSTEM_PROMPT, prompt, ProposeActionOutput)
+            return sanitize_proposal_output(raw_prop)
+        return sanitize_proposal_output(self._mock_propose_action(hypothesis, records, tried_actions))
 
     # --- Deterministic offline simulation (used ONLY when no external LLM API key is configured) ---
 

@@ -79,6 +79,9 @@ def aggregate_incident_facts(incident_id: str) -> dict[str, Any]:
     for rec in records:
         if rec.status == "ok":
             all_valid_ids.append(rec.id)
+            if rec.tool == "verify_window":
+                # Verification polling windows must never alter gateway predicate facts
+                continue
             # Keep the most recent valid evidence per tool, preserving ID provenance
             by_tool[rec.tool] = {
                 "evidence_id": rec.id,

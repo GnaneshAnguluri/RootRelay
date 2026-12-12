@@ -20,7 +20,11 @@ from sse_starlette.sse import EventSourceResponse
 load_dotenv()
 
 from backend.agent.graph import build_agent_graph, build_checkpointer
-from backend.agent.llm import RootRelayLLMClient
+from backend.agent.llm import (
+    RootRelayLLMClient,
+    get_runtime_llm_config,
+    set_runtime_llm_config,
+)
 from backend.agent.schemas import CaseState
 from backend.db import (
     ApprovalRow,
@@ -36,10 +40,11 @@ from backend.events import event_bus
 from backend.evidence.store import aggregate_incident_facts, get_evidence
 from backend.executor import execute_action
 from backend.gateway.approvals import compute_approval_token, default_expiry_iso
-from backend.gateway.decide import ActionProposalInput, load_catalog
+from backend.gateway.decide import ActionProposalInput, decide, load_catalog
 from backend.reporting import build_incident_bundle
 from backend.scenarios import SCENARIO_NAMES, inject_fault, reset_demo_stack
-from backend.tools.diagnostics import set_logs_blind
+from backend.settings import get_pace_mode, set_pace_mode
+from backend.tools.diagnostics import is_logs_blind, set_logs_blind
 from backend.verifier import verify_recovery
 
 
@@ -61,10 +66,17 @@ _graph = None
 def get_graph():
     global _checkpointer, _graph
     with _graph_lock:
-        if _graph is None:
+        if _checkpointer is None:
             _checkpointer = build_checkpointer()
+        if _graph is None:
             _graph = build_agent_graph(checkpointer=_checkpointer, llm_client=RootRelayLLMClient())
         return _graph
+
+
+def reset_graph_cache() -> None:
+    global _graph
+    with _graph_lock:
+        _graph = None
 
 
 @app.on_event("startup")
@@ -93,6 +105,31 @@ class ApprovalRequest(BaseModel):
 
 class LogsBlindRequest(BaseModel):
     enabled: bool
+
+
+class LlmConfigRequest(BaseModel):
+    mode: Literal["auto", "browser", "rules"] = "auto"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+
+
+class LlmTestRequest(BaseModel):
+    mode: Literal["auto", "browser", "rules"] | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+class PaceRequest(BaseModel):
+    pace: Literal["fast", "realtime"]
+
+
+class GatewayEvalRequest(BaseModel):
+    incident_id: str
+    action: str
+    target: str
+    role: Literal["viewer", "oncall", "admin"] = "oncall"
 
 
 def _run_graph_start(incident_id: str, initial_state: CaseState) -> None:
@@ -306,6 +343,7 @@ def get_incident(incident_id: str) -> dict[str, Any]:
                     "title": entry["event"].replace("_", " ").title(),
                     "detail": json.dumps(entry["payload"])[:220],
                     "data": entry["payload"],
+                    "by": entry["payload"].get("by"),
                 }
             )
     bundle["timeline"] = timeline
@@ -528,6 +566,124 @@ def live_metrics() -> dict[str, Any]:
             pass
 
     return {"metrics": metrics, "health": health_data, "releases": releases_data}
+
+
+@app.get("/llm/status")
+def llm_status() -> dict[str, Any]:
+    client = RootRelayLLMClient()
+    return {
+        "configured": client.uses_live_llm,
+        "model": client.model if client.uses_live_llm else None,
+        "provider": "gemini" if client.is_gemini else ("openai-compatible" if client.uses_live_llm else "rules"),
+        "mode_label": client.mode_label,
+        "runtime": get_runtime_llm_config(),
+    }
+
+
+@app.post("/llm/config")
+def llm_config(req: LlmConfigRequest) -> dict[str, Any]:
+    set_runtime_llm_config(mode=req.mode, base_url=req.base_url, model=req.model, api_key=req.api_key)
+    reset_graph_cache()
+    return llm_status()
+
+
+@app.post("/llm/test")
+def llm_test(req: LlmTestRequest | None = None) -> dict[str, Any]:
+    req = req or LlmTestRequest()
+    if req.mode == "rules":
+        return {"ok": False, "model": None, "provider": "rules", "latency_ms": 0, "error": "Rule-based mode selected"}
+    if req.mode == "browser":
+        client = RootRelayLLMClient(
+            base_url=req.base_url,
+            model=req.model,
+            api_key=req.api_key,
+            provider="auto",
+        )
+    else:
+        client = RootRelayLLMClient()
+    return client.test_connection()
+
+
+@app.get("/settings")
+def get_settings() -> dict[str, Any]:
+    return {"pace": get_pace_mode()}
+
+
+@app.post("/settings")
+def update_settings(req: PaceRequest) -> dict[str, Any]:
+    return {"pace": set_pace_mode(req.pace)}
+
+
+@app.get("/gateway/catalog")
+def gateway_catalog() -> dict[str, Any]:
+    return {"actions": load_catalog()}
+
+
+@app.post("/gateway/evaluate")
+def gateway_evaluate(req: GatewayEvalRequest) -> dict[str, Any]:
+    bundle = build_incident_bundle(req.incident_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Incident {req.incident_id} not found")
+    facts = aggregate_incident_facts(req.incident_id)
+    ev_ids = [e["id"] for e in bundle["evidence"] if e["status"] == "ok" and e["tool"] != "verify_window"]
+    gd = decide(
+        ActionProposalInput(action=req.action, target=req.target, evidence_ids=ev_ids),
+        facts,
+        requester_role=req.role,
+    )
+    return gd.model_dump()
+
+
+@app.get("/telemetry/live")
+def telemetry_live() -> dict[str, Any]:
+    shop_url = os.getenv("SHOP_API_URL", "http://127.0.0.1:8001").rstrip("/")
+    dep_url = os.getenv("DEPLOYER_URL", "http://127.0.0.1:8002").rstrip("/")
+    metrics: dict[str, Any] = {}
+    health_data: dict[str, Any] = {"status": "unreachable", "version": "unknown", "http_status": 0}
+    logs_data: list[dict[str, Any]] = []
+    db_health: dict[str, Any] = {"up": False}
+    releases_data: dict[str, Any] = {"active_version": "unknown", "releases": []}
+
+    with httpx.Client(timeout=2.5) as client:
+        try:
+            r = client.get(f"{shop_url}/metrics/summary", params={"window_sec": 300, "bucket_sec": 10})
+            if r.status_code == 200:
+                metrics = r.json()
+        except Exception:
+            pass
+        try:
+            h = client.get(f"{shop_url}/health")
+            health_data = h.json() if h.headers.get("content-type", "").startswith("application/json") else {"status": str(h.status_code)}
+            health_data["http_status"] = h.status_code
+        except Exception:
+            pass
+        try:
+            lg = client.get(f"{shop_url}/admin/logs", params={"since_sec": 600, "limit": 50})
+            if lg.status_code == 200:
+                logs_data = lg.json().get("logs", [])
+        except Exception:
+            pass
+        try:
+            db = client.get(f"{shop_url}/admin/db_health")
+            if db.status_code == 200:
+                db_health = db.json()
+        except Exception:
+            pass
+        try:
+            d = client.get(f"{dep_url}/releases", params={"limit": 10})
+            if d.status_code == 200:
+                releases_data = d.json()
+        except Exception:
+            pass
+
+    return {
+        "metrics": metrics,
+        "health": health_data,
+        "logs": logs_data,
+        "db_health": db_health,
+        "releases": releases_data,
+        "logs_blind": is_logs_blind(),
+    }
 
 
 @app.get("/eval/latest")

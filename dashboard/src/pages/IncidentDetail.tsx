@@ -33,8 +33,9 @@ import type {
   LiveMetricsResponse,
   TimelineEvent,
 } from "../types";
-import { EvidenceModal } from "./EvidenceModal";
-import { GateBadge, StatusBadge } from "./StatusBadge";
+import { EvidenceModal } from "../components/EvidenceModal";
+import { GateBadge, StatusBadge } from "../components/StatusBadge";
+import { Button, Card, EvChip, SectionTitle, clockTime, downloadText } from "../components/ui";
 
 interface Props {
   incidentId: string;
@@ -42,14 +43,78 @@ interface Props {
   onBack: () => void;
 }
 
+type StepState = "done" | "active" | "todo" | "failed" | "skipped";
+
+function computeSteps(detail: IncidentDetailData) {
+  const inc = detail.incident;
+  const st = inc.status;
+  const isFinal = st === "resolved" || st === "escalated";
+  const gated = detail.proposals.filter((p) => p.gate_decision);
+  const top = detail.hypotheses.find((h) => h.valid && h.supporting_ids.length > 0);
+  const confident = !!top && top.confidence >= 0.6;
+  const approved = detail.approvals.find((a) => a.decision === "approve" || a.decision === "override");
+  const rejected = detail.approvals.find((a) => a.decision === "reject");
+  const exec = detail.executions[detail.executions.length - 1];
+  const ver = detail.verifications[detail.verifications.length - 1];
+
+  const investigate: StepState = detail.hypotheses.length > 0 || isFinal ? "done" : "active";
+  let diagnose: StepState = "todo";
+  if (detail.hypotheses.length > 0) diagnose = confident ? "done" : isFinal ? "failed" : "active";
+  else if (isFinal) diagnose = "failed";
+
+  let validate: StepState = "todo";
+  if (gated.length > 0) validate = "done";
+  else if (diagnose === "failed") validate = "skipped";
+  else if (diagnose === "done") validate = isFinal ? "failed" : "active";
+
+  let approve: StepState = "todo";
+  if (approved) approve = "done";
+  else if (rejected) approve = "failed";
+  else if (st === "awaiting_approval") approve = "active";
+  else if (exec) approve = "skipped";
+  else if (isFinal)
+    approve = gated.length && gated.every((p) => p.gate_decision?.decision === "BLOCK") ? "failed" : "skipped";
+
+  let remediate: StepState = "todo";
+  if (exec) remediate = exec.executed ? "done" : "failed";
+  else if (st === "executing") remediate = "active";
+  else if (isFinal) remediate = "skipped";
+
+  let verify: StepState = "todo";
+  if (ver && (isFinal || ver.recovered)) verify = ver.recovered ? "done" : "failed";
+  else if (st === "verifying") verify = "active";
+  else if (isFinal) verify = "skipped";
+
+  const blockedCount = gated.filter((p) => p.gate_decision?.decision === "BLOCK").length;
+
+  return [
+    { label: "Detect", state: "done" as StepState, note: String(inc.alert?.name || "Alert") },
+    { label: "Investigate", state: investigate, note: `${inc.tool_calls}/8 tools` },
+    { label: "Diagnose", state: diagnose, note: top ? `${Math.round(top.confidence * 100)}% top cause` : undefined },
+    { label: "Validate", state: validate, note: gated.length ? `${blockedCount} blocked` : undefined },
+    { label: "Approve", state: approve, note: approved ? approved.approver : st === "awaiting_approval" ? "Waiting" : undefined },
+    { label: "Remediate", state: remediate, note: exec ? (exec.executed ? "Executed" : "Refused") : undefined },
+    { label: "Verify", state: verify, note: ver ? (ver.recovered ? "3 clean" : "Failed") : undefined },
+  ];
+}
+
+const STEP_STYLES: Record<StepState, string> = {
+  done: "border-emerald-300 bg-emerald-50 text-emerald-800",
+  active: "border-blue-400 bg-blue-50 text-blue-800 ring-2 ring-blue-200",
+  todo: "border-slate-200 bg-slate-50 text-slate-500",
+  failed: "border-rose-300 bg-rose-50 text-rose-800",
+  skipped: "border-slate-200 bg-slate-50 text-slate-400 opacity-70",
+};
+
 const TIMELINE_STYLES: Record<string, string> = {
-  read: "border-l-slate-500 bg-slate-900/70 text-slate-200",
-  info: "border-l-slate-500 bg-slate-900/70 text-slate-200",
-  blocked: "border-l-rose-500 bg-rose-950/30 text-rose-200",
-  approval: "border-l-amber-400 bg-amber-950/30 text-amber-200",
-  executed: "border-l-blue-500 bg-blue-950/30 text-blue-200",
-  verified: "border-l-emerald-500 bg-emerald-950/30 text-emerald-200",
-  escalated: "border-l-rose-600 bg-rose-950/40 text-rose-200",
+  read: "border-l-slate-400 bg-slate-50 text-slate-900",
+  plan: "border-l-sky-500 bg-sky-50/70 text-slate-900",
+  info: "border-l-slate-400 bg-slate-50 text-slate-900",
+  blocked: "border-l-rose-500 bg-rose-50/70 text-rose-950",
+  approval: "border-l-amber-500 bg-amber-50/80 text-amber-950",
+  executed: "border-l-blue-600 bg-blue-50/70 text-blue-950",
+  verified: "border-l-emerald-500 bg-emerald-50/80 text-emerald-950",
+  escalated: "border-l-rose-600 bg-rose-50 text-rose-950",
 };
 
 export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBack }) => {
@@ -76,7 +141,7 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
         }
       }
     } catch {
-      // ignore transient errors while polling
+      // ignore transient polling errors
     }
   };
 
@@ -109,6 +174,10 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
       "incident_created",
       "tool_result",
       "agent_plan",
+      "agent_propose",
+      "untrusted_instruction_flagged",
+      "llm_step_fallback",
+      "llm_fallback",
       "hypotheses_validated",
       "citation_escalation",
       "gate_decision",
@@ -129,9 +198,7 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
 
   const evidenceMap = useMemo(() => {
     const map: Record<string, EvidenceRecord> = {};
-    for (const ev of detail?.evidence || []) {
-      map[ev.id] = ev;
-    }
+    for (const ev of detail?.evidence || []) map[ev.id] = ev;
     return map;
   }, [detail]);
 
@@ -141,8 +208,7 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
       return;
     }
     try {
-      const rec = await fetchEvidence(evId);
-      setSelectedEvidence(rec);
+      setSelectedEvidence(await fetchEvidence(evId));
     } catch {
       // ignore
     }
@@ -189,17 +255,6 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
     }
   };
 
-  const downloadFile = (content: string, filename: string, mime: string) => {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  // Build verification chart series from live shop-api series + verification windows
   const chartData = useMemo(() => {
     const series = liveMetrics?.metrics?.series || [];
     if (series.length > 0) {
@@ -221,7 +276,6 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
     const exec = detail?.executions?.[0];
     if (!exec?.started_at || chartData.length === 0) return undefined;
     const execTime = exec.started_at.slice(11, 19);
-    // Find nearest bucket timestamp on x-axis
     let best = chartData[0].time;
     for (const pt of chartData) {
       if (pt.time <= execTime) best = pt.time;
@@ -230,14 +284,11 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
   }, [detail, chartData]);
 
   if (!detail) {
-    return (
-      <div className="p-10 text-center text-slate-400">
-        Loading incident {incidentId}...
-      </div>
-    );
+    return <div className="p-10 text-center text-slate-500">Loading incident {incidentId}...</div>;
   }
 
   const { incident, hypotheses, proposals, pending_approval, evidence_passport, verifications, report } = detail;
+  const steps = computeSteps(detail);
   const elapsedDisplay =
     incident.mttr_seconds !== null
       ? `${incident.mttr_seconds}s`
@@ -245,27 +296,27 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
 
   return (
     <div className="space-y-6">
-      {/* 1. Header */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/85 p-5">
+      {/* 1. Header + 7-Step Progress Bar */}
+      <Card>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <button
               onClick={onBack}
-              className="rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:bg-slate-700"
-              title="Back to Incidents"
+              className="rounded-xl border border-slate-200 bg-slate-50 p-2 text-slate-700 hover:bg-slate-100"
+              title="Back to Console"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="h-4 w-4" />
             </button>
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <span className="font-mono font-bold text-lg text-sky-300">{incident.id}</span>
-                <h1 className="text-xl font-bold text-slate-100">
+                <span className="font-mono text-lg font-bold text-blue-700">{incident.id}</span>
+                <h1 className="text-xl font-bold text-slate-900">
                   {String(incident.alert?.name || "Incident")}
                 </h1>
                 <StatusBadge status={incident.status} />
               </div>
-              <p className="text-xs text-slate-400 mt-1">
-                Service: <span className="font-mono text-slate-200">{incident.service}</span> ·{" "}
+              <p className="mt-1 text-xs text-slate-600">
+                Service: <span className="font-mono font-semibold text-slate-800">{incident.service}</span> ·{" "}
                 {String(incident.alert?.description || "")}
               </p>
             </div>
@@ -273,104 +324,120 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
 
           <div className="flex items-center gap-5 text-sm">
             <div className="text-right">
-              <div className="text-xs text-slate-400 flex items-center gap-1 justify-end">
-                <Clock className="w-3.5 h-3.5" /> Elapsed / MTTR
+              <div className="flex items-center justify-end gap-1 text-xs text-slate-500">
+                <Clock className="h-3.5 w-3.5" /> Elapsed / MTTR
               </div>
-              <div className="font-mono font-bold text-slate-100">{elapsedDisplay}</div>
+              <div className="font-mono font-bold text-slate-900">{elapsedDisplay}</div>
             </div>
             <div className="text-right">
-              <div className="text-xs text-slate-400">Tool Calls</div>
-              <div className="font-mono font-bold text-slate-100">{incident.tool_calls}/8</div>
+              <div className="text-xs text-slate-500">Tool Calls</div>
+              <div className="font-mono font-bold text-slate-900">{incident.tool_calls}/8</div>
             </div>
             <div className="text-right">
-              <div className="text-xs text-slate-400">LLM Mode</div>
-              <div className="font-mono text-xs text-slate-300">
-                {incident.llm_mode || "auto"}
+              <div className="text-xs text-slate-500">Reasoning</div>
+              <div className="font-mono text-xs font-medium text-slate-700">
+                {incident.llm_mode || "rules"}
               </div>
             </div>
           </div>
         </div>
-      </div>
+
+        {/* 7-Step Flow Progress Bar */}
+        <ol className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          {steps.map((s, idx) => (
+            <li key={s.label} className={`rounded-xl border px-3 py-2 text-xs ${STEP_STYLES[s.state]}`}>
+              <div className="font-mono text-[10px] opacity-75">
+                {idx + 1}. {s.state.toUpperCase()}
+              </div>
+              <div className="font-semibold">{s.label}</div>
+              {s.note && <div className="mt-0.5 truncate text-[11px] opacity-85">{s.note}</div>}
+            </li>
+          ))}
+        </ol>
+      </Card>
 
       {/* 2. Live Timeline (SSE) */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-base font-semibold text-slate-100">Live Investigation Timeline</h2>
-          <div className="flex flex-wrap gap-2 text-[11px]">
-            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">Read</span>
-            <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-500/30">
-              Blocked
-            </span>
-            <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/30">
-              Approval
-            </span>
-            <span className="px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-500/30">
-              Executed
-            </span>
-            <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30">
-              Verified
-            </span>
+      <Card>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <SectionTitle title="Live Investigation Timeline (SSE)" />
+          <div className="flex flex-wrap gap-1.5 text-[11px]">
+            <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">Read</span>
+            <span className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-rose-700">Blocked</span>
+            <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800">Approval</span>
+            <span className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-blue-800">Executed</span>
+            <span className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800">Verified</span>
           </div>
         </div>
 
-        <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+        <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
           {timeline.map((ev, idx) => (
             <div
               key={`${ev.ts}-${idx}`}
-              className={`border-l-4 rounded-r-lg px-3.5 py-2.5 text-sm ${
+              className={`rounded-r-xl border border-l-4 border-slate-200 px-3.5 py-2.5 text-sm ${
                 TIMELINE_STYLES[ev.category] || TIMELINE_STYLES.info
               }`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold">{ev.title}</span>
-                <span className="font-mono text-[11px] opacity-75">{ev.ts.slice(11, 19)}</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold">{ev.title}</span>
+                  {ev.by && ev.by !== "system" && (
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                        ev.by === "llm"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-slate-200 text-slate-700"
+                      }`}
+                    >
+                      {ev.by}
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono text-[11px] text-slate-500">{clockTime(ev.ts)}</span>
               </div>
-              {ev.detail && <div className="text-xs opacity-90 mt-0.5 break-words">{ev.detail}</div>}
+              {ev.detail && <div className="mt-0.5 break-words text-xs opacity-90">{ev.detail}</div>}
             </div>
           ))}
         </div>
-      </div>
+      </Card>
 
       {/* 3. Hypotheses Table */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <h2 className="text-base font-semibold text-slate-100 mb-3">
-          Competing Root-Cause Hypotheses{" "}
-          <span className="text-xs font-normal text-slate-400">
-            (click any EV-xxx chip to inspect raw facts & excerpt)
-          </span>
-        </h2>
+      <Card>
+        <SectionTitle
+          title="Competing Root-Cause Hypotheses"
+          hint="Click any EV-xxx chip to inspect raw deterministic facts and excerpt."
+        />
         {hypotheses.length === 0 ? (
-          <div className="text-sm text-slate-400">Collecting evidence before ranking hypotheses...</div>
+          <div className="text-sm text-slate-500">Collecting evidence before ranking hypotheses...</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+              <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
                 <tr>
                   <th className="py-2.5 pr-4">Cause</th>
-                  <th className="py-2.5 pr-4 w-44">Confidence</th>
+                  <th className="w-44 py-2.5 pr-4">Confidence</th>
                   <th className="py-2.5 pr-4">Supporting</th>
                   <th className="py-2.5 pr-4">Contradicting</th>
                   <th className="py-2.5">Citation Check</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-slate-200">
                 {hypotheses.map((h) => (
                   <tr key={h.id} className={!h.valid ? "opacity-60" : ""}>
                     <td className="py-3 pr-4">
-                      <div className="font-semibold text-slate-100">{h.cause}</div>
-                      <div className="text-xs text-slate-400">{h.description}</div>
+                      <div className="font-semibold text-slate-900">{h.cause}</div>
+                      <div className="text-xs text-slate-500">{h.description}</div>
                     </td>
                     <td className="py-3 pr-4">
                       <div className="flex items-center gap-2">
-                        <div className="w-24 h-2 rounded-full bg-slate-800 overflow-hidden">
+                        <div className="h-2 w-24 overflow-hidden rounded-full bg-slate-200">
                           <div
                             className={`h-full rounded-full ${
-                              h.confidence >= 0.6 ? "bg-sky-400" : "bg-amber-400"
+                              h.confidence >= 0.6 ? "bg-blue-600" : "bg-amber-500"
                             }`}
                             style={{ width: `${Math.round(h.confidence * 100)}%` }}
                           />
                         </div>
-                        <span className="font-mono text-xs text-slate-200">
+                        <span className="font-mono text-xs font-semibold text-slate-700">
                           {Math.round(h.confidence * 100)}%
                         </span>
                       </div>
@@ -378,16 +445,10 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
                     <td className="py-3 pr-4">
                       <div className="flex flex-wrap gap-1.5">
                         {h.supporting_ids.length === 0 ? (
-                          <span className="text-xs text-slate-500">—</span>
+                          <span className="text-xs text-slate-400">—</span>
                         ) : (
                           h.supporting_ids.map((eid) => (
-                            <button
-                              key={eid}
-                              onClick={() => openEvidenceChip(eid)}
-                              className="font-mono text-xs px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30"
-                            >
-                              {eid}
-                            </button>
+                            <EvChip key={eid} id={eid} tone="ok" onClick={() => openEvidenceChip(eid)} />
                           ))
                         )}
                       </div>
@@ -395,25 +456,19 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
                     <td className="py-3 pr-4">
                       <div className="flex flex-wrap gap-1.5">
                         {h.contradicting_ids.length === 0 ? (
-                          <span className="text-xs text-slate-500">—</span>
+                          <span className="text-xs text-slate-400">—</span>
                         ) : (
                           h.contradicting_ids.map((eid) => (
-                            <button
-                              key={eid}
-                              onClick={() => openEvidenceChip(eid)}
-                              className="font-mono text-xs px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/30"
-                            >
-                              {eid}
-                            </button>
+                            <EvChip key={eid} id={eid} tone="bad" onClick={() => openEvidenceChip(eid)} />
                           ))
                         )}
                       </div>
                     </td>
                     <td className="py-3 text-xs">
                       {h.valid ? (
-                        <span className="text-emerald-400 font-medium">Valid</span>
+                        <span className="font-semibold text-emerald-700">Valid</span>
                       ) : (
-                        <span className="text-rose-400 font-medium">
+                        <span className="font-semibold text-rose-700">
                           Dropped ({h.validation_reason})
                         </span>
                       )}
@@ -424,19 +479,16 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
             </table>
           </div>
         )}
-      </div>
+      </Card>
 
-      {/* 4. Policy Gateway Panel */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="flex items-center gap-2 mb-3">
-          <ShieldAlert className="w-4 h-4 text-sky-400" />
-          <h2 className="text-base font-semibold text-slate-100">
-            Policy Gateway Decisions (Deterministic · Zero LLM)
-          </h2>
-        </div>
-
+      {/* 4. Policy Gateway Decisions */}
+      <Card>
+        <SectionTitle
+          icon={<ShieldAlert className="h-4 w-4 text-blue-700" />}
+          title="Policy Gateway Decisions (Deterministic · Zero LLM)"
+        />
         {proposals.length === 0 ? (
-          <div className="text-sm text-slate-400">
+          <div className="text-sm text-slate-500">
             No remediation action proposed (waiting on evidence or escalated cleanly).
           </div>
         ) : (
@@ -446,35 +498,35 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
               return (
                 <div
                   key={p.id}
-                  className={`rounded-lg border p-4 ${
+                  className={`rounded-xl border p-4 ${
                     gd?.decision === "BLOCK"
-                      ? "border-rose-500/40 bg-rose-950/20"
+                      ? "border-rose-300 bg-rose-50/70"
                       : gd?.decision === "NEEDS_APPROVAL"
-                      ? "border-amber-500/40 bg-amber-950/15"
-                      : "border-emerald-500/40 bg-emerald-950/15"
+                      ? "border-amber-300 bg-amber-50/70"
+                      : "border-emerald-300 bg-emerald-50/70"
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
                       {gd && <GateBadge decision={gd.decision} />}
-                      <span className="font-mono font-bold text-sm text-slate-100">
+                      <span className="font-mono text-sm font-bold text-slate-900">
                         {p.action}({p.target})
                       </span>
                       {p.hypothesis_cause && (
-                        <span className="text-xs text-slate-400">for {p.hypothesis_cause}</span>
+                        <span className="text-xs text-slate-500">for {p.hypothesis_cause}</span>
                       )}
                     </div>
-                    <div className="text-xs font-mono text-slate-400">
+                    <div className="font-mono text-xs text-slate-500">
                       risk={gd?.risk} · blast_radius={gd?.blast_radius}
                     </div>
                   </div>
-                  <ul className="mt-2 space-y-1 text-xs text-slate-200 list-disc list-inside">
+                  <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-slate-700">
                     {(gd?.reasons || []).map((r, idx) => (
                       <li key={idx}>{r}</li>
                     ))}
                   </ul>
                   {gd?.decision === "BLOCK" && incident.status === "escalated" && (
-                    <div className="mt-3 pt-2 border-t border-rose-500/20">
+                    <div className="mt-3 border-t border-rose-200 pt-2.5">
                       {overrideTargetId === p.id ? (
                         <div className="flex flex-wrap items-center gap-2">
                           <input
@@ -482,28 +534,21 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
                             value={overrideReason}
                             onChange={(e) => setOverrideReason(e.target.value)}
                             placeholder="Admin written justification for override..."
-                            className="flex-1 min-w-[220px] rounded bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100"
+                            className="min-w-[220px] flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900"
                           />
-                          <button
-                            onClick={() => handleOverride(p.id)}
-                            disabled={submitting}
-                            className="rounded bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white"
-                          >
+                          <Button size="sm" variant="danger" onClick={() => handleOverride(p.id)} disabled={submitting}>
                             Confirm Admin Override
-                          </button>
-                          <button
-                            onClick={() => setOverrideTargetId(null)}
-                            className="rounded bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300"
-                          >
+                          </Button>
+                          <Button size="sm" onClick={() => setOverrideTargetId(null)}>
                             Cancel
-                          </button>
+                          </Button>
                         </div>
                       ) : (
                         <button
                           onClick={() => setOverrideTargetId(p.id)}
-                          className="text-xs text-rose-300 underline hover:text-rose-200"
+                          className="text-xs font-medium text-rose-700 underline hover:text-rose-900"
                         >
-                          Admin Override (logged to audit trail)
+                          Admin Override (logged to append-only audit trail)
                         </button>
                       )}
                     </div>
@@ -513,87 +558,77 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
             })}
           </div>
         )}
-      </div>
+      </Card>
 
       {/* 5. Approval Card + Evidence Passport */}
-      <div
-        className={`rounded-xl border p-5 ${
-          incident.status === "awaiting_approval"
-            ? "border-amber-500/60 bg-amber-950/20 shadow-lg shadow-amber-950/20"
-            : "border-slate-800 bg-slate-900/80"
-        }`}
-      >
-        <div className="flex items-center justify-between mb-4">
+      <Card tone={incident.status === "awaiting_approval" ? "amber" : "default"}>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-amber-400" />
-            <h2 className="text-base font-semibold text-slate-100">
+            <KeyRound className="h-4 w-4 text-amber-700" />
+            <h2 className="text-base font-semibold text-slate-900">
               Evidence Passport & Target-Specific Approval
             </h2>
           </div>
           {pending_approval && (
-            <span className="font-mono text-xs text-amber-300">
+            <span className="font-mono text-xs text-amber-800">
               token: {pending_approval.token_hash.slice(0, 14)}…
             </span>
           )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm rounded-lg border border-slate-800 bg-slate-950/70 p-4">
+        <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm md:grid-cols-2">
           <div>
-            <div className="text-xs text-slate-400">Proposed Action</div>
-            <div className="font-mono font-semibold text-slate-100 mt-0.5">
+            <div className="text-xs text-slate-500">Proposed Action</div>
+            <div className="mt-0.5 font-mono font-semibold text-slate-900">
               {evidence_passport.proposed_action}
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-400">Root Cause Claim</div>
-            <div className="font-medium text-slate-100 mt-0.5">
+            <div className="text-xs text-slate-500">Root Cause Claim</div>
+            <div className="mt-0.5 font-semibold text-slate-900">
               {evidence_passport.root_cause_claim}
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-400">Supporting Evidence</div>
-            <div className="flex flex-wrap gap-1.5 mt-1">
+            <div className="text-xs text-slate-500">Supporting Evidence</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
               {evidence_passport.supporting_evidence.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => openEvidenceChip(s.id)}
-                  className="font-mono text-xs px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/30"
-                >
-                  {s.id}
-                </button>
+                <EvChip key={s.id} id={s.id} onClick={() => openEvidenceChip(s.id)} />
               ))}
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-400">Gate Decision & Expected Impact</div>
-            <div className="text-xs text-slate-200 mt-0.5">{evidence_passport.gate_decision}</div>
-            <div className="text-xs text-slate-400 mt-0.5">{evidence_passport.expected_impact}</div>
+            <div className="text-xs text-slate-500">Gate Decision & Expected Impact</div>
+            <div className="mt-0.5 text-xs font-medium text-slate-800">
+              {evidence_passport.gate_decision}
+            </div>
+            <div className="mt-0.5 text-xs text-slate-600">{evidence_passport.expected_impact}</div>
           </div>
           <div>
-            <div className="text-xs text-slate-400">Contradicted / Blocked Alternatives</div>
+            <div className="text-xs text-slate-500">Contradicted / Blocked Alternatives</div>
             {evidence_passport.contradicting_or_blocked.length === 0 ? (
-              <div className="text-xs text-slate-500 mt-0.5">None</div>
+              <div className="mt-0.5 text-xs text-slate-400">None</div>
             ) : (
               evidence_passport.contradicting_or_blocked.map((b, i) => (
-                <div key={i} className="text-xs text-rose-300 mt-0.5">
+                <div key={i} className="mt-0.5 text-xs text-rose-700">
                   {b.action}({b.target}) BLOCKED: {b.reasons[0]}
                 </div>
               ))
             )}
           </div>
           <div>
-            <div className="text-xs text-slate-400">Approval & Outcome</div>
-            <div className="text-xs text-slate-200 mt-0.5">{evidence_passport.approval}</div>
-            <div className="font-mono text-xs mt-1">
+            <div className="text-xs text-slate-500">Approval & Outcome</div>
+            <div className="mt-0.5 text-xs text-slate-800">{evidence_passport.approval}</div>
+            <div className="mt-1 font-mono text-xs">
               executed:{" "}
-              <span className={evidence_passport.outcome.executed ? "text-blue-300" : "text-slate-400"}>
+              <span className={evidence_passport.outcome.executed ? "font-bold text-blue-700" : "text-slate-500"}>
                 {String(evidence_passport.outcome.executed)}
               </span>{" "}
               · recovered:{" "}
               <span
-                className={
-                  evidence_passport.outcome.recovered ? "text-emerald-400" : "text-rose-400"
-                }
+                className={`font-bold ${
+                  evidence_passport.outcome.recovered ? "text-emerald-700" : "text-rose-700"
+                }`}
               >
                 {String(evidence_passport.outcome.recovered)}
               </span>
@@ -602,29 +637,29 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
         </div>
 
         {actionError && (
-          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+          <div className="mt-3 rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
             {actionError}
           </div>
         )}
 
         {incident.status === "awaiting_approval" && pending_approval && (
-          <div className="mt-4 pt-4 border-t border-amber-500/30 space-y-3">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="mt-4 space-y-3 border-t border-amber-300 pt-4">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Approver Name</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Approver Name</label>
                 <input
                   type="text"
                   value={approver}
                   onChange={(e) => setApprover(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Role (RBAC enforced)</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Role (RBAC enforced)</label>
                 <select
                   value={role}
                   onChange={(e) => setRole(e.target.value as "oncall" | "admin" | "viewer")}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 >
                   <option value="oncall">oncall</option>
                   <option value="admin">admin</option>
@@ -632,57 +667,57 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Justification Reason</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Justification Reason</label>
                 <input
                   type="text"
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 />
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <button
+              <Button
+                variant="emerald"
                 onClick={() => handleApproval("approve")}
                 disabled={submitting || !approver.trim() || !reason.trim()}
-                className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
               >
-                <CheckCircle2 className="w-4 h-4" />
+                <CheckCircle2 className="h-4 w-4" />
                 Approve {pending_approval.action} ({pending_approval.target})
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="danger"
                 onClick={() => handleApproval("reject")}
                 disabled={submitting || !approver.trim() || !reason.trim()}
-                className="inline-flex items-center gap-2 rounded-lg bg-rose-600/80 hover:bg-rose-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
               >
-                <XCircle className="w-4 h-4" />
+                <XCircle className="h-4 w-4" />
                 Reject & Escalate
-              </button>
-              <span className="text-xs text-slate-400">
+              </Button>
+              <span className="text-xs text-slate-600">
                 Allowed roles: {pending_approval.allowed_roles.join(", ")} · Expires:{" "}
-                {pending_approval.expires_at.slice(11, 19)} UTC
+                {clockTime(pending_approval.expires_at)}
               </span>
             </div>
           </div>
         )}
-      </div>
+      </Card>
 
       {/* 6. Verification Chart */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <Card>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-base font-semibold text-slate-100">
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
+            <h2 className="text-base font-semibold text-slate-900">
               Recovery Verification Chart (Error Rate % & 3 Clean Windows)
             </h2>
           </div>
           {verifications.length > 0 && (
             <span
-              className={`text-xs font-semibold px-2.5 py-1 rounded border ${
+              className={`rounded-lg border px-2.5 py-1 text-xs font-semibold ${
                 verifications[verifications.length - 1].recovered
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                  : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                  : "border-rose-300 bg-rose-50 text-rose-800"
               }`}
             >
               {verifications[verifications.length - 1].summary}
@@ -692,16 +727,16 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
 
         <div className="h-64 w-full">
           {chartData.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-sm text-slate-500">
+            <div className="flex h-full items-center justify-center text-sm text-slate-400">
               Waiting for time-series telemetry...
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData} margin={{ top: 10, right: 24, left: 0, bottom: 5 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis dataKey="time" stroke="#94a3b8" fontSize={12} />
+              <LineChart data={chartData} margin={{ top: 12, right: 24, left: 0, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="time" stroke="#64748b" fontSize={12} />
                 <YAxis
-                  stroke="#94a3b8"
+                  stroke="#64748b"
                   fontSize={12}
                   domain={[0, 100]}
                   tickFormatter={(v) => `${v}%`}
@@ -711,27 +746,28 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
                     backgroundColor: "#0f172a",
                     borderColor: "#334155",
                     color: "#f8fafc",
+                    borderRadius: 8,
                   }}
                 />
                 <ReferenceLine
                   y={1}
-                  stroke="#10b981"
+                  stroke="#059669"
                   strokeDasharray="6 4"
-                  label={{ value: "Recovery < 1%", position: "right", fill: "#10b981", fontSize: 11 }}
+                  label={{ value: "Recovery < 1%", position: "right", fill: "#059669", fontSize: 11 }}
                 />
                 {executionMarkerLabel && (
                   <ReferenceLine
                     x={executionMarkerLabel}
-                    stroke="#3b82f6"
+                    stroke="#2563eb"
                     strokeWidth={2}
-                    label={{ value: "Action Executed", position: "top", fill: "#60a5fa", fontSize: 11 }}
+                    label={{ value: "Action Executed", position: "top", fill: "#2563eb", fontSize: 11 }}
                   />
                 )}
                 <Line
                   type="monotone"
                   dataKey="error_pct"
                   name="Error Rate (%)"
-                  stroke="#f43f5e"
+                  stroke="#e11d48"
                   strokeWidth={2.5}
                   dot={false}
                   isAnimationActive={false}
@@ -747,10 +783,10 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
               <button
                 key={w.evidence_id}
                 onClick={() => openEvidenceChip(w.evidence_id)}
-                className={`text-xs font-mono px-3 py-1.5 rounded-lg border ${
+                className={`rounded-xl border px-3 py-1.5 font-mono text-xs font-medium ${
                   w.clean
-                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                    : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                    ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                    : "border-rose-300 bg-rose-50 text-rose-800"
                 }`}
               >
                 {w.evidence_id} · +{w.elapsed_sec}s · err={(w.error_rate * 100).toFixed(1)}% ·{" "}
@@ -759,50 +795,50 @@ export const IncidentDetail: React.FC<Props> = ({ incidentId, liveMetrics, onBac
             ))}
           </div>
         )}
-      </div>
+      </Card>
 
       {/* 7. Final Report */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+      <Card>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <FileText className="w-4 h-4 text-sky-400" />
-            <h2 className="text-base font-semibold text-slate-100">Final Incident Report</h2>
+            <FileText className="h-4 w-4 text-blue-700" />
+            <h2 className="text-base font-semibold text-slate-900">Final Incident Report</h2>
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <Button
+              size="sm"
               onClick={() =>
-                downloadFile(
+                downloadText(
                   JSON.stringify(report.json, null, 2),
                   `${incident.id}-report.json`,
                   "application/json"
                 )
               }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
             >
-              <Download className="w-3.5 h-3.5" /> Export JSON
-            </button>
-            <button
+              <Download className="h-3.5 w-3.5" /> Export JSON
+            </Button>
+            <Button
+              size="sm"
               onClick={() =>
-                downloadFile(report.markdown, `${incident.id}-report.md`, "text/markdown")
+                downloadText(report.markdown, `${incident.id}-report.md`, "text/markdown")
               }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
             >
-              <Download className="w-3.5 h-3.5" /> Export Markdown
-            </button>
+              <Download className="h-3.5 w-3.5" /> Export Markdown
+            </Button>
           </div>
         </div>
 
         {evidence_passport.outcome.escalation_reason && (
-          <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-sm text-rose-200 flex items-center gap-2">
-            <AlertOctagon className="w-4 h-4 shrink-0" />
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 py-2.5 text-sm text-rose-800">
+            <AlertOctagon className="h-4 w-4 shrink-0" />
             <span>Escalated: {evidence_passport.outcome.escalation_reason}</span>
           </div>
         )}
 
-        <pre className="rounded-lg bg-slate-950 border border-slate-800 p-4 font-mono text-xs text-slate-300 whitespace-pre-wrap overflow-x-auto">
+        <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs text-slate-200">
           {report.markdown}
         </pre>
-      </div>
+      </Card>
 
       <EvidenceModal evidence={selectedEvidence} onClose={() => setSelectedEvidence(null)} />
     </div>
