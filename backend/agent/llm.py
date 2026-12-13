@@ -34,6 +34,9 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_MODEL_CHAIN = (DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL)
+RETIRED_GEMINI_ENV_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"}
+GEMINI_REASONING_EFFORT_VALUES = {"minimal", "low", "medium", "high", "xhigh"}
+DEFAULT_GEMINI_REASONING_EFFORT = "auto"  # "low" for tool planning, "medium" for RCA & action proposal
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
 
@@ -158,8 +161,10 @@ class RootRelayLLMClient:
             self.provider = env_provider
 
         self.timeout_sec = float(
-            timeout_sec if timeout_sec is not None else os.getenv("AGENT_LLM_TIMEOUT_SEC", "30")
+            timeout_sec if timeout_sec is not None else os.getenv("AGENT_LLM_TIMEOUT_SEC", "45")
         )
+        raw_effort = (os.getenv("GEMINI_REASONING_EFFORT") or DEFAULT_GEMINI_REASONING_EFFORT).strip().lower()
+        self.reasoning_effort_mode = raw_effort if (raw_effort in GEMINI_REASONING_EFFORT_VALUES or raw_effort in {"auto", "adaptive", "default"}) else DEFAULT_GEMINI_REASONING_EFFORT
 
         env_llm_key = os.getenv("LLM_API_KEY", "").strip()
         env_gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
@@ -182,12 +187,14 @@ class RootRelayLLMClient:
             raw_base = env_base
 
         env_model = (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "").strip()
+        model_from_env = False
         if model is not None:
             raw_model = model.strip()
         elif rt["mode"] == "browser" and rt["model"]:
             raw_model = rt["model"]
         else:
             raw_model = env_model
+            model_from_env = bool(raw_model)
 
         custom_non_openai_base = bool(raw_base and raw_base.rstrip("/") != DEFAULT_OPENAI_BASE_URL)
         looks_like_gemini_key = self.api_key.startswith("AIza") or (
@@ -201,7 +208,11 @@ class RootRelayLLMClient:
         ):
             self.is_gemini = True
             self.base_url = raw_base if custom_non_openai_base else GEMINI_OPENAI_BASE_URL
-            if not raw_model or raw_model in {"auto", DEFAULT_OPENAI_MODEL}:
+            if (
+                not raw_model
+                or raw_model in {"auto", DEFAULT_OPENAI_MODEL}
+                or (model_from_env and raw_model in RETIRED_GEMINI_ENV_MODELS)
+            ):
                 self._base_model = DEFAULT_GEMINI_MODEL
             else:
                 self._base_model = raw_model
@@ -249,6 +260,15 @@ class RootRelayLLMClient:
             return f"{prefix}:{self.model}"
         return "deterministic-fallback"
 
+    def _resolve_reasoning_effort(self, stage_default: str) -> str | None:
+        if not self.is_gemini:
+            return None
+        if self.reasoning_effort_mode in GEMINI_REASONING_EFFORT_VALUES:
+            return self.reasoning_effort_mode
+        if self.reasoning_effort_mode == "default":
+            return None
+        return stage_default
+
     def test_connection(self) -> dict[str, Any]:
         if not self.uses_live_llm:
             return {
@@ -265,28 +285,39 @@ class RootRelayLLMClient:
         for candidate_model in self._candidate_models():
             t0 = time.perf_counter()
             last_model = candidate_model
-            try:
-                client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=min(self.timeout_sec, 15.0))
-                resp = client.chat.completions.create(
-                    model=candidate_model,
-                    messages=[{"role": "user", "content": 'Reply with JSON {"ok": true}'}],
-                    temperature=0.0,
-                    max_tokens=30,
-                )
-                last_ms = round((time.perf_counter() - t0) * 1000)
-                _ = resp.choices[0].message.content
-                if self._auto_fallback:
-                    _record_resolved_gemini_model(self.base_url, self.api_key, candidate_model)
-                return {
-                    "ok": True,
-                    "model": candidate_model,
-                    "provider": provider_label,
-                    "latency_ms": last_ms,
-                    "error": None,
-                }
-            except Exception as exc:
-                last_ms = round((time.perf_counter() - t0) * 1000)
-                last_err = exc
+            use_effort = self._resolve_reasoning_effort("minimal")
+            for _ in range(2):
+                try:
+                    client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=min(self.timeout_sec, 15.0))
+                    kwargs: dict[str, Any] = {
+                        "model": candidate_model,
+                        "messages": [{"role": "user", "content": 'Reply with JSON {"ok": true}'}],
+                        "temperature": 0.0,
+                        # Reserve room so internal thinking tokens never truncate short health probes
+                        "max_tokens": 256,
+                    }
+                    if use_effort:
+                        kwargs["reasoning_effort"] = use_effort
+                    resp = client.chat.completions.create(**kwargs)
+                    last_ms = round((time.perf_counter() - t0) * 1000)
+                    _ = resp.choices[0].message.content
+                    if self._auto_fallback:
+                        _record_resolved_gemini_model(self.base_url, self.api_key, candidate_model)
+                    return {
+                        "ok": True,
+                        "model": candidate_model,
+                        "provider": provider_label,
+                        "latency_ms": last_ms,
+                        "error": None,
+                    }
+                except Exception as exc:
+                    last_ms = round((time.perf_counter() - t0) * 1000)
+                    last_err = exc
+                    err_low = str(exc).lower()
+                    if use_effort and any(tok in err_low for tok in ("reasoning_effort", "thinking", "invalid argument")):
+                        use_effort = None
+                        continue
+                    break
         return {
             "ok": False,
             "model": last_model,
@@ -295,7 +326,13 @@ class RootRelayLLMClient:
             "error": str(last_err) if last_err else "Connection test failed",
         }
 
-    def _call_structured(self, system_prompt: str, user_prompt: str, schema: Type[T]) -> T:
+    def _call_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: Type[T],
+        reasoning_effort: str = "medium",
+    ) -> T:
         last_err: Exception | None = None
         keys = self._api_keys or [self.api_key]
         candidates = self._candidate_models()
@@ -303,16 +340,19 @@ class RootRelayLLMClient:
         for cand_idx, candidate_model in enumerate(candidates):
             has_fallback = cand_idx < len(candidates) - 1
             use_response_format = True
+            active_effort = self._resolve_reasoning_effort(reasoning_effort)
             parse_err: Exception | None = None
+            content_attempts = 0
+            api_failures = 0
 
-            for attempt in range(2):  # 1 initial + 1 retry on same model
-                key = keys[min(attempt, len(keys) - 1)]
+            for _ in range(4):
+                key = keys[min(content_attempts + api_failures, len(keys) - 1)]
                 client = OpenAI(base_url=self.base_url, api_key=key, timeout=self.timeout_sec)
                 messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ]
-                if attempt == 1 and parse_err is not None:
+                if content_attempts >= 1 and parse_err is not None:
                     messages.append(
                         {
                             "role": "user",
@@ -326,6 +366,8 @@ class RootRelayLLMClient:
                 }
                 if use_response_format:
                     kwargs["response_format"] = {"type": "json_object"}
+                if active_effort:
+                    kwargs["reasoning_effort"] = active_effort
                 try:
                     resp = client.chat.completions.create(**kwargs)
                 except Exception as api_exc:
@@ -334,16 +376,23 @@ class RootRelayLLMClient:
                     if "response_format" in err_low and use_response_format:
                         use_response_format = False
                         continue
-                    # Model missing/unavailable fails over immediately to fallback (gemini-3.8-flash);
-                    # other API errors rotate key if present or fail over after retrying.
+                    if active_effort and any(
+                        tok in err_low for tok in ("reasoning_effort", "thinking", "invalid argument")
+                    ):
+                        active_effort = None
+                        continue
+                    api_failures += 1
                     model_unavailable = any(
                         tok in err_low
                         for tok in ("404", "not found", "not_found", "does not exist", "unsupported", "permission")
                     )
-                    if has_fallback and (model_unavailable or attempt == 1 or len(keys) == 1):
+                    if has_fallback and (model_unavailable or api_failures >= 2 or len(keys) == 1):
+                        break
+                    if api_failures >= 2:
                         break
                     continue
 
+                content_attempts += 1
                 try:
                     content = resp.choices[0].message.content or "{}"
                     parsed = extract_json_object(content)
@@ -354,6 +403,8 @@ class RootRelayLLMClient:
                 except Exception as exc:
                     parse_err = exc
                     last_err = exc
+                    if content_attempts >= 2:
+                        break
 
             # Only fall back to next model if the API call itself failed, not if a healthy model emitted bad JSON
             if parse_err is not None:
@@ -370,13 +421,13 @@ class RootRelayLLMClient:
     ) -> ToolPlanOutput:
         if self.uses_live_llm:
             prompt = build_plan_prompt(alert, records, tool_calls, max_calls)
-            return self._call_structured(PLAN_SYSTEM_PROMPT, prompt, ToolPlanOutput)
+            return self._call_structured(PLAN_SYSTEM_PROMPT, prompt, ToolPlanOutput, reasoning_effort="low")
         return self._mock_plan_next_tool(records, tool_calls, max_calls)
 
     def rank_hypotheses(self, alert: dict[str, Any], records: list[EvidenceRecord]) -> RankHypothesesOutput:
         if self.uses_live_llm:
             prompt = build_rank_prompt(alert, records)
-            out = self._call_structured(RANK_SYSTEM_PROMPT, prompt, RankHypothesesOutput)
+            out = self._call_structured(RANK_SYSTEM_PROMPT, prompt, RankHypothesesOutput, reasoning_effort="medium")
             clamped = [
                 h.model_copy(
                     update={
@@ -400,7 +451,9 @@ class RootRelayLLMClient:
     ) -> ProposeActionOutput:
         if self.uses_live_llm:
             prompt = build_propose_prompt(hypothesis.model_dump(), records, blocked_reasons, tried_actions)
-            raw_prop = self._call_structured(PROPOSE_SYSTEM_PROMPT, prompt, ProposeActionOutput)
+            raw_prop = self._call_structured(
+                PROPOSE_SYSTEM_PROMPT, prompt, ProposeActionOutput, reasoning_effort="medium"
+            )
             return sanitize_proposal_output(raw_prop)
         return sanitize_proposal_output(self._mock_propose_action(hypothesis, records, tried_actions))
 

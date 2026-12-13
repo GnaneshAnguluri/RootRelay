@@ -107,6 +107,8 @@ Create `.env` from `.env.example` and add your Gemini key (or comma-separated ke
 GEMINI_API_KEY=AIza...
 # Auto-prefers gemini-4-hydrogen and falls back to gemini-3.8-flash if Hydrogen is unavailable
 GEMINI_MODEL=gemini-4-hydrogen
+# Balanced non-zero thinking budget: "auto" uses "low" for tool planning and "medium" for RCA/propose
+GEMINI_REASONING_EFFORT=auto
 LLM_PROVIDER=auto
 ```
 

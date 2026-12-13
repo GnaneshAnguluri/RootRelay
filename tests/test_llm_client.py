@@ -21,7 +21,7 @@ def _reset_gemini_model_cache():
     clear_gemini_model_cache()
     yield
     clear_gemini_model_cache()
-from backend.agent.schemas import ToolPlanOutput
+from backend.agent.schemas import Hypothesis, ToolPlanOutput
 from backend.evidence.schema import EvidenceRecord
 
 
@@ -181,3 +181,87 @@ def test_hydrogen_falls_back_to_3_8_flash_in_structured_call(monkeypatch):
     assert plan.tool == "get_metrics"
     assert seen_models == [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]
     assert client.model == FALLBACK_GEMINI_MODEL
+
+
+def test_retired_env_gemini_model_auto_upgrades(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeRetiredEnvTest")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+
+    client = RootRelayLLMClient()
+    assert client.model == DEFAULT_GEMINI_MODEL
+    assert client._auto_fallback is True
+
+
+def test_adaptive_reasoning_effort_levels_and_unsupported_fallback(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeThinkingTest")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+
+    seen_calls: list[dict] = []
+
+    class CaptureCompletions:
+        def create(self, **kwargs):
+            seen_calls.append(kwargs)
+            sys_txt = kwargs["messages"][0]["content"]
+            if "rank competing" in sys_txt.lower() or "hypotheses" in sys_txt.lower():
+                payload = {
+                    "hypotheses": [
+                        {
+                            "cause": "Faulty release v2",
+                            "category": "deploy",
+                            "confidence": 0.9,
+                            "supporting_ids": ["EV-001"],
+                            "contradicting_ids": [],
+                            "description": "Errors on v2",
+                        }
+                    ]
+                }
+            elif "propose" in sys_txt.lower() or "remediation" in sys_txt.lower():
+                payload = {
+                    "action": "rollback_deployment",
+                    "target": "shop-api",
+                    "params": {"target_version": "v1"},
+                    "evidence_ids": ["EV-001"],
+                    "expected_impact": "Drops errors",
+                    "reason": "v2 faulty",
+                }
+            else:
+                payload = {"decision": "call_tool", "tool": "get_metrics", "args": {}, "reason": "Check"}
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=CaptureCompletions()))
+    client = RootRelayLLMClient()
+    hyp = Hypothesis(cause="Faulty release v2", category="deploy", confidence=0.9, supporting_ids=["EV-001"])
+    with patch("backend.agent.llm.OpenAI", return_value=fake_openai):
+        client.plan_next_tool({"name": "Checkout500Spike"}, [_sample_record()], 1, 8)
+        client.rank_hypotheses({"name": "Checkout500Spike"}, [_sample_record()])
+        client.propose_action(hyp, [_sample_record()], [], [])
+        conn = client.test_connection()
+
+    assert [c.get("reasoning_effort") for c in seen_calls] == ["low", "medium", "medium", "minimal"]
+    assert seen_calls[-1]["max_tokens"] == 256
+    assert conn["ok"] is True
+
+    # If a checkpoint rejects reasoning_effort, strip it gracefully and retry cleanly
+    retry_calls: list[dict] = []
+
+    class RejectEffortOnce:
+        def create(self, **kwargs):
+            retry_calls.append(kwargs)
+            if "reasoning_effort" in kwargs:
+                raise RuntimeError("400 Invalid Argument: reasoning_effort unsupported")
+            payload = {"decision": "call_tool", "tool": "get_metrics", "args": {}, "reason": "Ok"}
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+
+    with patch("backend.agent.llm.OpenAI", return_value=SimpleNamespace(chat=SimpleNamespace(completions=RejectEffortOnce()))):
+        plan = client.plan_next_tool({"name": "Checkout500Spike"}, [_sample_record()], 1, 8)
+
+    assert plan.tool == "get_metrics"
+    assert len(retry_calls) == 2
+    assert "reasoning_effort" in retry_calls[0]
+    assert "reasoning_effort" not in retry_calls[1]
