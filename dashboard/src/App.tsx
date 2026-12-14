@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  Activity,
   BookOpen,
   Cpu,
   Gauge,
@@ -13,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   fetchIncidents,
+  createCustomIncident,
   fetchLiveMetrics,
   fetchSettings,
   resetDemoStack,
@@ -38,16 +38,14 @@ export const App: React.FC = () => {
   const [liveMetrics, setLiveMetrics] = useState<LiveMetricsResponse | null>(null);
   const [projector, setProjector] = useState(false);
   const [pace, setPace] = useState<"fast" | "realtime">("fast");
+  const [busyScenario, setBusyScenario] = useState<string | null>(null);
+  const [demoError, setDemoError] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
   const refreshAll = async () => {
-    try {
-      const [list, live] = await Promise.all([fetchIncidents(), fetchLiveMetrics()]);
-      setIncidents(list);
-      setLiveMetrics(live);
-    } catch {
-      // backend starting
-    }
+    const [list, live] = await Promise.allSettled([fetchIncidents(), fetchLiveMetrics()]);
+    if (list.status === "fulfilled") setIncidents(list.value);
+    setLiveMetrics(live.status === "fulfilled" ? live.value : null);
   };
 
   useEffect(() => {
@@ -59,8 +57,13 @@ export const App: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [page, selectedId]);
+
   const navigate = (target: string) => {
     setMoreOpen(false);
+    setDemoError(null);
     if (target.startsWith("incident:")) {
       const id = target.split(":")[1];
       setSelectedId(id);
@@ -72,10 +75,23 @@ export const App: React.FC = () => {
   };
 
   const handleRunScenario = async (name: string) => {
-    const res = await runScenario(name);
-    await refreshAll();
-    setSelectedId(res.incident_id);
-    setPage("incident");
+    setBusyScenario(name);
+    try {
+      const res = await runScenario(name);
+      navigate(`incident:${res.incident_id}`);
+      void refreshAll();
+    } finally {
+      setBusyScenario(null);
+    }
+  };
+
+  const startDemo = async () => {
+    setDemoError(null);
+    try {
+      await handleRunScenario("bad_deploy");
+    } catch (error) {
+      setDemoError(error instanceof Error ? error.message : "The demo could not start.");
+    }
   };
 
   const handleResetStack = async () => {
@@ -93,14 +109,12 @@ export const App: React.FC = () => {
   };
 
   const waiting = incidents.filter((i) => i.status === "awaiting_approval").length;
-  const curr = liveMetrics?.metrics?.current;
-  const activeVersion = liveMetrics?.releases?.active_version || liveMetrics?.health?.version || "v1";
   const activeNav = page === "incident" ? "console" : page;
 
   return (
-    <div className={`min-h-screen bg-slate-50 text-slate-900 ${projector ? "projector-mode" : ""}`}>
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 shadow-sm backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-5 gap-y-3 px-5 py-3 sm:px-8">
+    <div className={`min-h-screen bg-[radial-gradient(ellipse_at_top,_#eff6ff_0%,_#f6f8fc_38%,_#f6f8fc_100%)] text-slate-900 ${projector ? "projector-mode" : ""}`}>
+      <header className="relative z-30 lg:sticky lg:top-0 border-b border-slate-200/80 bg-white/90 shadow-[0_2px_14px_rgba(15,23,42,0.045)] backdrop-blur-xl">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3.5 sm:px-8">
           <button
             onClick={() => navigate("overview")}
             className="flex items-center gap-2.5 text-left"
@@ -114,7 +128,7 @@ export const App: React.FC = () => {
             </div>
           </button>
 
-          <nav className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1">
+          <nav aria-label="Main navigation" className="order-last grid w-full grid-cols-4 items-center gap-1 sm:w-auto lg:order-none lg:flex rounded-xl border border-slate-200/80 bg-slate-100/80 p-1 shadow-inner shadow-slate-200/40">
             {[
               { key: "overview", label: "Overview", icon: <Home className="h-4 w-4" /> },
               { key: "console", label: "Console", icon: <LayoutDashboard className="h-4 w-4" /> },
@@ -123,13 +137,14 @@ export const App: React.FC = () => {
               <button
                 key={item.key}
                 onClick={() => navigate(item.key)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                aria-current={activeNav === item.key ? "page" : undefined}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-1 py-2 text-sm font-medium transition-colors duration-150 sm:px-3 ${
                   activeNav === item.key
-                    ? "bg-white text-blue-700 shadow-sm ring-1 ring-slate-200"
+                    ? "bg-white text-blue-700 shadow-sm ring-1 ring-blue-100"
                     : "text-slate-600 hover:bg-white hover:text-slate-900"
                 }`}
               >
-                {item.icon}
+                <span className="hidden sm:inline-flex" aria-hidden="true">{item.icon}</span>
                 {item.label}
                 {item.key === "console" && waiting > 0 && (
                   <span className="rounded-full bg-amber-400 px-1.5 text-xs font-bold text-slate-950">
@@ -139,11 +154,24 @@ export const App: React.FC = () => {
               </button>
             ))}
 
-            <div className="relative">
+            <div
+              className="relative"
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setMoreOpen(false);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && moreOpen) {
+                  event.currentTarget.querySelector("button")?.focus();
+                  setMoreOpen(false);
+                }
+              }}
+            >
               <button
                 type="button"
                 onClick={() => setMoreOpen(!moreOpen)}
-                className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                aria-expanded={moreOpen}
+                aria-controls={moreOpen ? "more-navigation" : undefined}
+                className={`w-full rounded-lg px-1 py-2 text-sm sm:px-3 font-medium ${
                   ["telemetry", "policy", "eval"].includes(activeNav)
                     ? "bg-blue-50 text-blue-700"
                     : "text-slate-600 hover:bg-white hover:text-slate-900"
@@ -152,7 +180,7 @@ export const App: React.FC = () => {
                 More ▾
               </button>
               {moreOpen && (
-                <div className="absolute left-0 top-full z-50 mt-2 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl">
+                <div id="more-navigation" className="absolute right-0 top-full z-50 sm:left-0 sm:right-auto mt-2 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl">
                   {[
                     { key: "telemetry", label: "Telemetry", icon: <Gauge className="h-4 w-4" /> },
                     { key: "policy", label: "Policy Gateway", icon: <Scale className="h-4 w-4" /> },
@@ -172,12 +200,7 @@ export const App: React.FC = () => {
             </div>
           </nav>
 
-          <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
-            <span className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 xl:inline-flex">
-              <Activity className="h-3.5 w-3.5 text-blue-700" />
-              shop-api {activeVersion} · {((curr?.error_rate ?? 0) * 100).toFixed(0)}% err
-            </span>
-
+          <div className="flex w-full flex-wrap items-center gap-2 text-xs sm:ml-auto sm:w-auto">
             <AiBadge />
 
             <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
@@ -185,6 +208,7 @@ export const App: React.FC = () => {
                 <button
                   key={mode}
                   onClick={() => handlePace(mode)}
+                  aria-pressed={pace === mode}
                   title={
                     mode === "fast"
                       ? "3s verification windows (quick demo)"
@@ -202,6 +226,8 @@ export const App: React.FC = () => {
 
             <button
               onClick={() => setProjector(!projector)}
+              aria-label="Projector mode"
+              aria-pressed={projector}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium ${
                 projector
                   ? "border-blue-400 bg-blue-50 text-blue-700"
@@ -215,12 +241,18 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-5 py-7 sm:px-8">
+      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-8 lg:py-9">
+        {(page === "overview" || page === "guide") && demoError && (
+          <p role="alert" className="mb-5 break-words rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+            {demoError}
+          </p>
+        )}
         {page === "overview" && (
           <Overview
             liveMetrics={liveMetrics}
             latestIncident={incidents[0]}
-            onStartDemo={() => handleRunScenario("bad_deploy")}
+            onStartDemo={startDemo}
+            demoPending={busyScenario !== null}
             onNavigate={navigate}
           />
         )}
@@ -229,9 +261,15 @@ export const App: React.FC = () => {
             incidents={incidents}
             liveMetrics={liveMetrics}
             onSelectIncident={(id) => navigate(`incident:${id}`)}
+            busyScenario={busyScenario}
             onRunScenario={handleRunScenario}
             onResetStack={handleResetStack}
             onRefresh={refreshAll}
+            onCreateCustomIncident={async (payload) => {
+              const result = await createCustomIncident(payload);
+              await refreshAll();
+              return result;
+            }}
           />
         )}
         {page === "incident" && selectedId && (
@@ -248,7 +286,8 @@ export const App: React.FC = () => {
         {page === "eval" && <Evaluation />}
         {page === "guide" && (
           <Guide
-            onStartDemo={() => handleRunScenario("bad_deploy")}
+            onStartDemo={startDemo}
+            demoPending={busyScenario !== null}
             onNavigate={navigate}
           />
         )}

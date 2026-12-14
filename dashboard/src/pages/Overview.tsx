@@ -2,7 +2,6 @@ import React, { useMemo } from "react";
 import {
   Activity,
   ArrowRight,
-  BookOpen,
   CheckCircle2,
   FileCheck2,
   GitBranch,
@@ -34,6 +33,7 @@ interface Props {
   liveMetrics: LiveMetricsResponse | null;
   latestIncident: IncidentSummary | undefined;
   onStartDemo: () => void;
+  demoPending: boolean;
   onNavigate: (page: string) => void;
 }
 
@@ -41,11 +41,13 @@ export const Overview: React.FC<Props> = ({
   liveMetrics,
   latestIncident,
   onStartDemo,
+  demoPending,
   onNavigate,
 }) => {
   const curr = liveMetrics?.metrics?.current;
-  const activeVersion = liveMetrics?.releases?.active_version || liveMetrics?.health?.version || "v1";
-  const degraded = (curr?.error_rate ?? 0) >= 0.05 || liveMetrics?.health?.http_status !== 200;
+  const activeVersion = liveMetrics?.releases?.active_version || liveMetrics?.health?.version || "—";
+  const healthStatus = liveMetrics?.health?.http_status;
+  const degraded = (curr?.error_rate ?? 0) >= 0.05 || (healthStatus !== undefined && healthStatus !== 200);
 
   const series = useMemo(
     () =>
@@ -78,11 +80,12 @@ export const Overview: React.FC<Props> = ({
               variant="primary"
               className="!rounded-xl !px-5 !py-3 shadow-lg shadow-blue-100"
               onClick={onStartDemo}
+              disabled={demoPending}
             >
-              <Play className="h-4 w-4" /> Start live demo
+              <Play className="h-4 w-4" /> {demoPending ? "Launching…" : "Start live demo"}
             </Button>
-            <Button className="!rounded-xl !px-4 !py-3" onClick={() => onNavigate("guide")}>
-              <BookOpen className="h-4 w-4" /> Simple guide
+            <Button className="!rounded-xl !px-4 !py-3" onClick={() => onNavigate("console")}>
+              <ArrowRight className="h-4 w-4" /> Browse scenarios
             </Button>
           </div>
           <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
@@ -97,7 +100,7 @@ export const Overview: React.FC<Props> = ({
               <Activity className="h-4 w-4 text-blue-700" /> Demo service (shop-api)
             </div>
             <span className="rounded-full border border-slate-200 px-2.5 py-1 text-[11px] text-slate-500">
-              Live telemetry
+              {curr ? "Live telemetry" : "Telemetry unavailable"}
             </span>
           </div>
           <div className="grid grid-cols-3 gap-2 px-6 py-5">
@@ -114,17 +117,17 @@ export const Overview: React.FC<Props> = ({
                   (curr?.error_rate ?? 0) >= 0.05 ? "text-rose-700" : "text-emerald-700"
                 }`}
               >
-                {((curr?.error_rate ?? 0) * 100).toFixed(1)}%
+                {curr ? `${(curr.error_rate * 100).toFixed(1)}%` : "—"}
               </div>
             </div>
             <div>
               <div className="text-xs text-slate-500">Status</div>
               <div
                 className={`mt-1.5 text-base font-bold ${
-                  degraded ? "text-amber-700" : "text-emerald-700"
+                  degraded ? "text-amber-700" : healthStatus ? "text-emerald-700" : "text-slate-600"
                 }`}
               >
-                {degraded ? "Degraded" : "Healthy"}
+                {degraded ? "Degraded" : healthStatus ? "Healthy" : "Unavailable"}
               </div>
             </div>
           </div>
@@ -132,20 +135,24 @@ export const Overview: React.FC<Props> = ({
             Error rate · recent window
           </div>
           <div className="h-32 px-3 pb-3">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={series.length ? series : [{ err: 0 }]}>
-                <YAxis hide domain={[0, 100]} />
-                <Area
-                  type="monotone"
-                  dataKey="err"
-                  stroke="#0284c7"
-                  strokeWidth={2}
-                  fill="#0ea5e9"
-                  fillOpacity={0.14}
-                  isAnimationActive={false}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+            {series.length >= 2 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={series}>
+                  <YAxis hide domain={[0, 100]} />
+                  <Area
+                    type="monotone"
+                    dataKey="err"
+                    stroke="#0284c7"
+                    strokeWidth={2}
+                    fill="#0ea5e9"
+                    fillOpacity={0.14}
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <p className="grid h-full place-items-center text-sm text-slate-500">Awaiting telemetry samples</p>
+            )}
           </div>
           <div className="border-t border-slate-200 bg-slate-50/70 px-6 py-4 text-xs text-slate-600">
             {latestIncident ? (

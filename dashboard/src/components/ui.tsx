@@ -6,13 +6,13 @@ export const Card: React.FC<{
   tone?: "default" | "sky" | "amber" | "rose";
 }> = ({ children, className = "", tone = "default" }) => {
   const tones = {
-    default: "border-slate-200 bg-white",
+    default: "border-slate-200/90 bg-gradient-to-br from-white via-white to-slate-50/80",
     sky: "border-sky-300 bg-blue-50/60",
     amber: "border-amber-300 bg-amber-50/70",
     rose: "border-rose-300 bg-rose-50/70",
   };
   return (
-    <div className={`rounded-2xl border p-5 shadow-sm shadow-slate-200/70 ${tones[tone]} ${className}`}>
+    <div className={`rounded-2xl border p-5 shadow-[0_2px_10px_rgba(15,23,42,0.045)] transition-shadow duration-200 hover:shadow-[0_8px_24px_rgba(15,23,42,0.07)] ${tones[tone]} ${className}`}>
       {children}
     </div>
   );
@@ -38,7 +38,7 @@ export const Button: React.FC<
   return (
     <button
       {...rest}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-xl font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${variants[variant]} ${sizes[size]} ${className}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-xl font-medium transition-all duration-150 hover:-translate-y-px active:translate-y-0 disabled:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 ${variants[variant]} ${sizes[size]} ${className}`}
     >
       {children}
     </button>
