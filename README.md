@@ -2,6 +2,8 @@
 
 **Evidence-Gated Incident Response Agent** (`SentinelOps` concept prototype for Code Relay 5.0 · Web2 – Agentic AI x TrueFoundry track).
 
+**Live Demo:** https://rootrelay.onrender.com/
+
 > *LLM proposes; the deterministic policy gateway decides.*
 
 RootRelay investigates synthetic production outages across a live e-commerce demo stack, collects read-only diagnostic evidence (`EV-xxx`), ranks competing root-cause hypotheses with strict citation verification, blocks unsupported or unauthorized fixes in a zero-LLM policy gateway, enforces target-specific human approval (`LangGraph interrupt()` + SQLite checkpointing), executes only allowlisted Python functions, and verifies service recovery across 3 consecutive clean windows before marking an incident resolved.
