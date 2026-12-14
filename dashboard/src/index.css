@@ -4,29 +4,50 @@
 
 :root {
   color-scheme: light;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: #f6f8fc;
 }
 
+html { scroll-behavior: smooth; }
 body {
-  background-color: #f8fafc;
+  margin: 0;
+  min-width: 320px;
+  background: #f6f8fc;
   color: #0f172a;
 }
+button, input, select, textarea { font: inherit; }
+button { -webkit-tap-highlight-color: transparent; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
+}
+::selection { background: #dbeafe; color: #1e3a8a; }
 
-.projector-mode {
-  font-size: 18px;
+/* Consistent surfaces across all existing dashboard pages. */
+main { min-height: calc(100vh - 76px); }
+main > div { animation: page-enter 220ms ease-out both; }
+@keyframes page-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+
+.projector-mode { font-size: 18px; }
+.projector-mode h1 { font-size: 2.15rem; }
+.projector-mode h2 { font-size: 1.4rem; }
+.projector-mode .text-xs { font-size: 0.92rem; }
+.projector-mode .text-sm { font-size: 1.05rem; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 
-.projector-mode h1 {
-  font-size: 2.15rem;
-}
+@layer components {
+  .scenario-card {
+    @apply flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition-shadow;
+  }
 
-.projector-mode h2 {
-  font-size: 1.4rem;
-}
-
-.projector-mode .text-xs {
-  font-size: 0.92rem;
-}
-
-.projector-mode .text-sm {
-  font-size: 1.05rem;
+  .scenario-card:hover,
+  .scenario-card:focus-within {
+    @apply border-blue-300 shadow-md;
+  }
 }

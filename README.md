@@ -142,6 +142,19 @@ Swapping between Gemini direct, TrueFoundry AI Gateway, and offline `determinist
 
 ---
 
+## Generative AI House upgrades
+
+The dashboard now includes a **Custom Incident** workflow alongside the original six reproducible scenarios:
+
+- Submit a natural-language incident with a service and severity.
+- Optionally retrieve relevant local runbooks before investigation. The starter knowledge base uses transparent lexical ranking and returns runbook IDs/titles; it does not require a paid vector database or external service.
+- Retrieved runbook context is added to the incident context as reference material. The existing LangGraph workflow still gathers live diagnostic evidence, validates evidence citations, and routes remediation through the deterministic policy gateway.
+- Search the runbook collection directly with `POST /knowledge/search` (`{"query":"database connection pool timeout"}`). List available documents with `GET /knowledge/runbooks`.
+
+The existing LangGraph nodes provide a coordinated investigation pipeline (intake, tool planning, diagnostics, hypothesis ranking, citation validation, proposal, policy gate, approval, execution, verification, reporting). This is a staged workflow, not a claim that each node is an independently hosted LLM agent. The existing approval, allowlist, and recovery-verification safeguards remain in place for custom incidents.
+
+To use live model reasoning, configure `GEMINI_API_KEY` or an OpenAI-compatible gateway as described below. Without credentials, the app explicitly falls back to its configured deterministic mode.
+
 ## Running Tests & Evaluation
 
 ```bash

@@ -51,6 +51,17 @@ export async function fetchEvidence(id: string): Promise<EvidenceRecord> {
   return await req<EvidenceRecord>(`/evidence/${id}`);
 }
 
+
+export async function createCustomIncident(payload: {
+  name: string;
+  service: string;
+  severity: "critical" | "warning" | "info";
+  description: string;
+  use_knowledge: boolean;
+}): Promise<{ incident_id: string; status: string; retrieved_runbooks: { id: string; title: string; score: number }[] }> {
+  return await req("/incidents", { method: "POST", body: JSON.stringify(payload) });
+}
+
 export async function runScenario(name: string): Promise<{ scenario: string; incident_id: string }> {
   return await req<{ scenario: string; incident_id: string }>(`/scenarios/${name}/run`, {
     method: "POST",

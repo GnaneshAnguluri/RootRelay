@@ -38,6 +38,7 @@ from backend.db import (
     utc_iso,
 )
 from backend.events import event_bus
+from backend.knowledge import RUNBOOKS, retrieve_runbooks
 from backend.evidence.store import aggregate_incident_facts, get_evidence
 from backend.executor import execute_action
 from backend.gateway.approvals import compute_approval_token, default_expiry_iso
@@ -96,6 +97,7 @@ class CreateIncidentRequest(BaseModel):
     severity: Literal["critical", "warning", "info"] = "critical"
     description: str = "Alert triggered on shop-api"
     scenario: str | None = None
+    use_knowledge: bool = True
     requester_role: str = "admin"
     started_at: str | None = None
 
@@ -232,11 +234,19 @@ def _run_override_execution(incident_id: str, proposal_id: str, approval_dict: d
 
 
 def start_incident_investigation(req: CreateIncidentRequest, background: bool = True) -> dict[str, Any]:
+    # Custom incidents are grounded with relevant local runbooks before entering the
+    # existing LangGraph workflow. The original six deterministic scenarios are unchanged.
+    retrieved_docs = retrieve_runbooks(req.description, limit=3) if req.use_knowledge and not req.scenario else []
+    enriched_description = req.description
+    if retrieved_docs:
+        context = "\n\nRetrieved runbook context (reference material; validate against live evidence):\n"
+        context += "\n".join(f"[{doc['id']}] {doc['title']}: {doc['content']}" for doc in retrieved_docs)
+        enriched_description = req.description + context
     alert_dict = {
         "name": req.name,
         "service": req.service,
         "severity": req.severity,
-        "description": req.description,
+        "description": enriched_description,
         "started_at": req.started_at or utc_iso(),
     }
     with get_session() as session:
@@ -278,7 +288,20 @@ def start_incident_investigation(req: CreateIncidentRequest, background: bool = 
     else:
         _run_graph_start(inc_id, state)
 
-    return {"incident_id": inc_id, "status": "investigating", "alert": alert_dict}
+    return {"incident_id": inc_id, "status": "investigating", "alert": alert_dict, "retrieved_runbooks": [{k: v for k, v in doc.items() if k != "content"} for doc in retrieved_docs]}
+
+
+@app.get("/knowledge/runbooks")
+def list_runbooks() -> dict[str, Any]:
+    return {"runbooks": [{"id": doc["id"], "title": doc["title"], "tags": doc["tags"]} for doc in RUNBOOKS]}
+
+
+@app.post("/knowledge/search")
+def search_knowledge(payload: dict[str, Any]) -> dict[str, Any]:
+    query = str(payload.get("query", "")).strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="query is required")
+    return {"query": query, "results": retrieve_runbooks(query, limit=5)}
 
 
 @app.get("/health")

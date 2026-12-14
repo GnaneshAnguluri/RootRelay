@@ -38,8 +38,9 @@ const FEATURES = [
 
 export const Guide: React.FC<{
   onStartDemo: () => void;
+  demoPending: boolean;
   onNavigate: (page: string) => void;
-}> = ({ onStartDemo, onNavigate }) => (
+}> = ({ onStartDemo, demoPending, onNavigate }) => (
   <div className="mx-auto max-w-5xl space-y-8">
     <PageHeader
       eyebrow="Guide"
@@ -55,8 +56,8 @@ export const Guide: React.FC<{
             Inject a broken v2 release, watch DB restart get blocked, approve the rollback, and verify recovery.
           </p>
         </div>
-        <Button variant="primary" onClick={onStartDemo}>
-          <Play className="h-4 w-4" /> Start Bad Deploy
+        <Button variant="primary" onClick={onStartDemo} disabled={demoPending}>
+          <Play className="h-4 w-4" /> {demoPending ? "Launching…" : "Start Bad Deploy"}
         </Button>
       </div>
     </Card>
